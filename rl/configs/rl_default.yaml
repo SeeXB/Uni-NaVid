@@ -1,0 +1,118 @@
+# ============================================================
+# Default RL config for Uni-NaVid ObjectNav PPO fine-tuning
+# All values can be overridden via --set key=value on the CLI
+# ============================================================
+
+# ---- Model / fine-tuning ----------------------------------
+model:
+  conv_mode: vicuna_v1
+  dtype: float16               # float16 | bfloat16
+
+  # Fine-tuning strategy: "lora" or "last_n_layers"
+  finetune_mode: lora
+
+  # LoRA hyper-parameters (used when finetune_mode=lora)
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0
+  # null → use default [q_proj, v_proj, k_proj, o_proj, gate_proj, up_proj, down_proj]
+  lora_target_modules: null
+
+  # Number of terminal transformer layers to unfreeze
+  # (used when finetune_mode=last_n_layers)
+  num_unfreeze_layers: 4
+
+  value_head_dropout: 0.0
+  map_projector_type: null      # set to "conv_map" if used during SL training
+  # Multi-GPU rollout: one inference model per extra GPU.
+  # GPU 0 is always the training model.  Set to null for single-GPU.
+  # Example: ["cuda:1", "cuda:2"] — loads inference copies on GPU 1 and GPU 2.
+  inference_devices: null
+
+# ---- PPO hyper-parameters ---------------------------------
+ppo:
+  lr: 5.0e-6
+  clip_eps: 0.1
+  entropy_coef: 1.0e-2
+  value_coef: 0.5
+  gamma: 0.99
+  gae_lambda: 0.95
+  max_grad_norm: 1.0
+
+  ppo_epochs: 2                # SGD passes per collected rollout
+  target_kl: 0.05              # early stopping KL threshold
+  rollout_steps: 128           # transitions collected before each update
+  mini_batch_size: 1           # transitions per gradient step
+  grad_accum_steps: 16          # effective batch = mini_batch_size * grad_accum_steps
+
+  total_updates: 2000          # total outer PPO iterations
+  warmup_steps: 60             # linear LR warmup
+  save_interval: 100           # checkpoint every N updates
+  save_limit: 2                # max saved update_XXXXX ckpts (0 = unlimited)
+  log_interval: 5              # log every N updates
+
+# ---- Environment ------------------------------------------
+env:
+  max_steps: 250               # episode truncation
+  map_patch_size: 128          # local map crop size (pixels) — matches SL training
+  num_envs: 1                  # parallel environments (set to 3 for 3x GPU)
+  shard_episodes: false         # split dataset across envs like eval
+
+# ---- Reward function parameters ---------------------------
+reward:
+  # Value map (high-confidence area gain)
+  value_map_scale: 2.0              # global multiplier on value-area gain reward
+  value_confidence_threshold: 0.6   # pixels above this score are treated as high-confidence
+  value_area_gain_scale: 1.0e-3     # per-pixel gain scale before value_map_scale
+
+  # Exploration map (absolute explored area in m²)
+  exploration_scale: 0.5                # reward per m² of new area
+  exploration_progress_threshold_m2: 0.01  # min new explored area (m²) to count as progress
+  stagnation_penalty: -0.5              # fired if no progress in stagnation_window steps
+  stagnation_window: 16                 # steps to look back for stagnation
+
+  # ESDF (collision avoidance, dynamic weight)
+  esdf_safety_margin: 0.2     # metres; below this distance → penalty
+  esdf_collision_penalty: -0.2 # max penalty (scales linearly with proximity)
+  esdf_clearance_bonus: 0.0    # optional bonus for being comfortably far (0=off)
+  esdf_map_resolution: 0.05    # metres/pixel for the ESDF grid
+  esdf_map_size: 20.0          # total map extent (metres) – covers typical scenes
+  esdf_inflation: 0.1          # extra inflation applied inside the ESDF
+  esdf_warmup_steps: 30000      # global steps over which ESDF weight ramps 0→1
+  esdf_weight_max: 0.5         # final ESDF penalty multiplier (0=off, 1=full)
+
+  # Task success / failure (terminal)
+  success_reward: 10.0
+  failure_penalty: -2.0
+
+  # Per-step survival cost (encourages finding target quickly).
+  step_penalty: -0.01
+
+# ---- Map / BLIP2-ITM settings ----------------------------
+map:
+  # BLIP2-ITM text prompt used to score candidate views for the ValueMap.
+  # "target_object" is replaced with the episode goal at runtime.
+  # Use "|" to add a second exploration channel (ITMPolicyV3-style).
+  text_prompt: "Seems like there is a target_object ahead."
+
+# ---- Video recording -------------------------------------
+# Set save_dir to a path to enable per-episode MP4 recording.
+# Set save_dir to null to disable (default).
+video:
+  save_dir: null               # e.g. "rl_runs/exp1/videos" — null = disabled
+  save_interval: 10            # record every N completed episodes (1 = every)
+  fps: 5                       # recording frame rate
+  frame_width: 960             # total width: left=RGB(480) + right=maps(480)
+  frame_height: 480            # total height
+
+# ---- Sensor meta (RGB-D camera) ---------------------------
+# Must match the Habitat config sensor settings.
+sensor_meta:
+  width: 640.0
+  height: 480.0
+  hfov: 79.0                   # degrees
+  min_depth: 0.5               # metres
+  max_depth: 5.0               # metres
+  camera_height: 1.5           # metres above ground
+  agent_radius: 0.18           # metres
+  normalize_depth: true

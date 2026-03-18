@@ -1,0 +1,31 @@
+# @package _global_
+
+# Copyright (c) 2023 Boston Dynamics AI Institute LLC. All rights reserved.
+
+defaults:
+  - /benchmark/nav/objectnav: objectnav_hm3d
+  - /habitat/task/lab_sensors:
+      - compass_sensor
+      - gps_sensor
+  - _self_
+
+habitat:
+  seed: 42
+  environment:
+    iterator_options:
+      max_scene_repeat_steps: 50000
+  task:
+    success_reward: 2.5
+    slack_reward: -1e-3
+    measurements:
+      distance_to_goal:
+        distance_to: VIEW_POINTS
+      success:
+        success_distance: 1.0
+      spl:
+        type: SPL
+  dataset:
+    type: ObjectNav-v1
+    split: train
+    scenes_dir: /ssd-empty/shixiongbo/data/scene_datasets
+    data_path: /ssd-empty/shixiongbo/data/datasets/objectnav_hm3d_v2/{split}/{split}.json.gz
