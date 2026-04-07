@@ -124,7 +124,6 @@ class ObstacleMap(BaseMap):
         )
         new_explored_area = cv2.dilate(new_explored_area, np.ones((3, 3), np.uint8), iterations=1)
         self.explored_area[new_explored_area > 0] = 1
-        self.explored_area[self._navigable_map == 0] = 0
         contours, _ = cv2.findContours(
             self.explored_area.astype(np.uint8),
             cv2.RETR_EXTERNAL,

@@ -16,6 +16,7 @@
 import os
 import warnings
 import shutil
+import json
 
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, BitsAndBytesConfig
 import torch
@@ -23,8 +24,50 @@ from uninavid.model import *
 from uninavid.constants import DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
 
 
+def _get_adapter_base_model_path(model_path, model_base=None):
+    """Infer base-model path from a PEFT adapter directory when possible."""
+    if model_base is not None:
+        return model_base
+
+    adapter_cfg_path = os.path.join(model_path, "adapter_config.json")
+    if not os.path.exists(adapter_cfg_path):
+        return None
+
+    with open(adapter_cfg_path, "r", encoding="utf-8") as f:
+        adapter_cfg = json.load(f)
+    return adapter_cfg.get("base_model_name_or_path", None)
+
+
+def _is_peft_adapter_dir(model_path):
+    return os.path.exists(os.path.join(model_path, "adapter_config.json"))
+
+
+def _is_vid_model_path(model_path):
+    cfg_path = os.path.join(model_path, "config.json")
+    if not os.path.exists(cfg_path):
+        return False
+
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+
+    architectures = cfg.get("architectures", [])
+    if "LlavaLlamaAttForCausalLM" in architectures:
+        return True
+    return bool(cfg.get("use_mm_proj", False))
+
+
 def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, load_4bit=False, device_map="auto", device="cuda"):
     kwargs = {"device_map": device_map}
+    adapter_base = _get_adapter_base_model_path(model_path, model_base)
+    is_adapter = _is_peft_adapter_dir(model_path)
+    is_vid_model = (
+        'vid' in model_name.lower()
+        or _is_vid_model_path(model_path)
+        or (adapter_base is not None and _is_vid_model_path(adapter_base))
+    )
 
     if load_8bit:
         kwargs['load_in_8bit'] = True
@@ -39,9 +82,34 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
     else:
         kwargs['torch_dtype'] = torch.float16
 
-    if 'vid' in model_name.lower():
+    if is_vid_model:
         # Load LLaMA-VID model
-        if model_base is not None:
+        if is_adapter:
+            from peft import PeftModel
+
+            if adapter_base is None:
+                raise ValueError(
+                    f"LoRA adapter found at {model_path}, but no base model path was provided "
+                    "and adapter_config.json does not contain base_model_name_or_path."
+                )
+
+            print('Loading Uni-NaVid base model...')
+            tokenizer = AutoTokenizer.from_pretrained(adapter_base, use_fast=False)
+            cfg_pretrained = AutoConfig.from_pretrained(adapter_base)
+            model = LlavaLlamaAttForCausalLM.from_pretrained(
+                adapter_base,
+                low_cpu_mem_usage=True,
+                config=cfg_pretrained,
+                **kwargs,
+            )
+
+            print(f"Loading LoRA weights from {model_path}")
+            model = PeftModel.from_pretrained(model, model_path)
+            print("Merging weights")
+            model = model.merge_and_unload()
+            print('Convert to FP16...')
+            model.to(torch.float16)
+        elif model_base is not None:
             # this may be mm projector only
             print('Loading LLaVA from base model...')
             tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
@@ -58,11 +126,20 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
     else:
         print('c')
         # Load language model
-        if model_base is not None:
+        if is_adapter or model_base is not None:
             # PEFT model
             from peft import PeftModel
-            tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
-            model = AutoModelForCausalLM.from_pretrained(model_base, torch_dtype=torch.float16, low_cpu_mem_usage=True, device_map="auto")
+            if adapter_base is None:
+                raise ValueError(
+                    f"LoRA adapter found at {model_path}, but no base model path was provided "
+                    "and adapter_config.json does not contain base_model_name_or_path."
+                )
+            tokenizer = AutoTokenizer.from_pretrained(adapter_base, use_fast=False)
+            model = AutoModelForCausalLM.from_pretrained(
+                adapter_base,
+                low_cpu_mem_usage=True,
+                **kwargs,
+            )
             print(f"Loading LoRA weights from {model_path}")
             model = PeftModel.from_pretrained(model, model_path)
             print(f"Merging weights")
@@ -80,7 +157,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
 
     image_processor = None
 
-    if 'vid' in model_name.lower():
+    if is_vid_model:
         mm_use_im_start_end = getattr(model.config, "mm_use_im_start_end", False)
         mm_use_im_patch_token = getattr(model.config, "mm_use_im_patch_token", True)
         if mm_use_im_patch_token:

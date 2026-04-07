@@ -6,7 +6,7 @@
 # ---- Model / fine-tuning ----------------------------------
 model:
   conv_mode: vicuna_v1
-  dtype: float16               # float16 | bfloat16
+  dtype: bfloat16               # float16 | bfloat16
 
   # Fine-tuning strategy: "lora" or "last_n_layers"
   finetune_mode: lora
@@ -23,6 +23,7 @@ model:
   num_unfreeze_layers: 4
 
   value_head_dropout: 0.0
+  sampling_temperature: 1.0     # rollout sampling temperature; PPO scoring uses the same value
   map_projector_type: null      # set to "conv_map" if used during SL training
   # Multi-GPU rollout: one inference model per extra GPU.
   # GPU 0 is always the training model.  Set to null for single-GPU.
@@ -31,7 +32,8 @@ model:
 
 # ---- PPO hyper-parameters ---------------------------------
 ppo:
-  lr: 5.0e-6
+  lr: 1.0e-6
+  value_head_lr_mult: 10.0    # value head LR = lr * value_head_lr_mult
   clip_eps: 0.1
   entropy_coef: 1.0e-2
   value_coef: 0.5
@@ -40,52 +42,67 @@ ppo:
   max_grad_norm: 1.0
 
   ppo_epochs: 2                # SGD passes per collected rollout
-  target_kl: 0.05              # early stopping KL threshold
-  rollout_steps: 128           # transitions collected before each update
-  mini_batch_size: 1           # transitions per gradient step
-  grad_accum_steps: 16          # effective batch = mini_batch_size * grad_accum_steps
+  target_kl: 0.15              # early stopping KL threshold
+  rollout_steps: 256           # transitions collected before each update
+  mini_batch_size: 4           # raised from 1; reduces advantage noise
+  grad_accum_steps: 4          # effective batch = mini_batch_size * grad_accum_steps = 16
 
   total_updates: 2000          # total outer PPO iterations
-  warmup_steps: 60             # linear LR warmup
+  warmup_steps: 480             # linear LR warmup
   save_interval: 100           # checkpoint every N updates
   save_limit: 2                # max saved update_XXXXX ckpts (0 = unlimited)
   log_interval: 5              # log every N updates
+  eval_episodes_per_update: 1  # run N complete eval episodes after each PPO update
 
 # ---- Environment ------------------------------------------
 env:
   max_steps: 250               # episode truncation
   map_patch_size: 128          # local map crop size (pixels) — matches SL training
   num_envs: 1                  # parallel environments (set to 3 for 3x GPU)
-  shard_episodes: false         # split dataset across envs like eval
+  shard_episodes: false        # split dataset across envs like eval
 
 # ---- Reward function parameters ---------------------------
 reward:
-  # Value map (high-confidence area gain)
-  value_map_scale: 2.0              # global multiplier on value-area gain reward
-  value_confidence_threshold: 0.6   # pixels above this score are treated as high-confidence
-  value_area_gain_scale: 1.0e-3     # per-pixel gain scale before value_map_scale
+  # --- Frontier shaping -----------------------------------------
+  # Exploration follows ApexNav-style switching:
+  # semantic-guided when frontier values are clearly separable,
+  # otherwise geometry-prior (closest frontier).
+  # In semantic-guided mode, the immediate best frontier is approximated
+  # as the nearest frontier inside the high-value subset.
+  frontier_w: 1.0
+  frontier_scale: 2.5
+  frontier_clip: 0.6
+  frontier_value_radius_m: 0.5
+  frontier_sigma_threshold: 0.015
+  frontier_max_to_mean_threshold: 1.10
+  frontier_max_to_mean_percentage: 0.90
 
-  # Exploration map (absolute explored area in m²)
-  exploration_scale: 0.5                # reward per m² of new area
-  exploration_progress_threshold_m2: 0.01  # min new explored area (m²) to count as progress
-  stagnation_penalty: -0.5              # fired if no progress in stagnation_window steps
-  stagnation_window: 16                 # steps to look back for stagnation
+  # --- Target shaping -------------------------------------------
+  # After the target is detected, switch to a sticky target phase
+  # and reward progress toward Habitat's target view points.
+  # Detection uses semantic visibility when available and falls back
+  # to a distance-to-viewpoint proxy otherwise.
+  target_w: 1.0
+  target_scale: 3.0
+  target_clip: 0.8
+  target_visible_min_pixels: 32
+  target_viewpoint_detect_distance: 1.5
 
-  # ESDF (collision avoidance, dynamic weight)
-  esdf_safety_margin: 0.2     # metres; below this distance → penalty
-  esdf_collision_penalty: -0.2 # max penalty (scales linearly with proximity)
-  esdf_clearance_bonus: 0.0    # optional bonus for being comfortably far (0=off)
-  esdf_map_resolution: 0.05    # metres/pixel for the ESDF grid
-  esdf_map_size: 20.0          # total map extent (metres) – covers typical scenes
-  esdf_inflation: 0.1          # extra inflation applied inside the ESDF
-  esdf_warmup_steps: 30000      # global steps over which ESDF weight ramps 0→1
-  esdf_weight_max: 0.5         # final ESDF penalty multiplier (0=off, 1=full)
+  # --- ESDF (static weight, no warmup ramp) ----------------------
+  # Max per-step penalty = esdf_weight * esdf_collision_penalty = 0.15 * -1.0 = -0.15
+  esdf_safety_margin: 0.2      # metres; below this distance -> penalty
+  esdf_collision_penalty: -1.0 # max magnitude (multiplied by esdf_weight)
+  esdf_clearance_bonus: 0.0    # optional bonus for being far from walls (0 = off)
+  esdf_weight: 0.15            # fixed weight
+  esdf_map_resolution: 0.05    # metres/pixel
+  esdf_map_size: 20.0          # map extent (metres)
+  esdf_inflation: 0.1
 
-  # Task success / failure (terminal)
-  success_reward: 10.0
-  failure_penalty: -2.0
+  # --- Terminal rewards ------------------------------------------
+  success_reward: 5.0
+  failure_penalty: -3.0
 
-  # Per-step survival cost (encourages finding target quickly).
+  # --- Per-step cost ---------------------------------------------
   step_penalty: -0.01
 
 # ---- Map / BLIP2-ITM settings ----------------------------
@@ -116,3 +133,7 @@ sensor_meta:
   camera_height: 1.5           # metres above ground
   agent_radius: 0.18           # metres
   normalize_depth: true
+
+hf_export:
+  hf_export_on_train_end: true
+  hf_export_dir: /mnt/sda/shixiongbo/model_zoo/rl-vid

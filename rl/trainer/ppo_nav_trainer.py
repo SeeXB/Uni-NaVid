@@ -32,8 +32,11 @@ import math
 import time
 import logging
 import shutil
+import sys
+import types
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -44,6 +47,47 @@ from concurrent.futures import ThreadPoolExecutor
 from torch.optim import AdamW
 from transformers import get_cosine_schedule_with_warmup
 
+_TRAINER_ROOT = Path(__file__).resolve().parents[3]
+for _p in (
+    _TRAINER_ROOT / "habitat-lab" / "habitat-lab",
+    _TRAINER_ROOT / "habitat-lab" / "habitat-baselines",
+):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+try:
+    from gym import spaces as gym_spaces
+except ImportError:
+    class _Space:
+        pass
+
+    class _Box(_Space):
+        def __init__(self, low, high, shape, dtype):
+            self.low = low
+            self.high = high
+            self.shape = tuple(shape)
+            self.dtype = np.dtype(dtype)
+
+    class _Discrete(_Space):
+        def __init__(self, n):
+            self.n = int(n)
+            self.shape = ()
+
+    class _Dict(_Space):
+        def __init__(self, spaces_dict):
+            self.spaces = dict(spaces_dict)
+
+    _gym_mod = types.ModuleType("gym")
+    _gym_mod.spaces = types.SimpleNamespace(
+        Space=_Space, Box=_Box, Discrete=_Discrete, Dict=_Dict
+    )
+    sys.modules.setdefault("gym", _gym_mod)
+    gym_spaces = _gym_mod.spaces
+
+from habitat_baselines.common.rollout_storage import RolloutStorage
+from habitat_baselines.rl.ppo.ppo_trainer import PPOTrainer as HabitatPPOTrainer
+from trainer.obs_pool import EpisodeObsPool, ObsRef
+
 logger = logging.getLogger(__name__)
 
 
@@ -53,16 +97,30 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Transition:
-    obs: Dict[str, Any]
-    action_id: int
-    log_prob: float              # rollout-time log-prob (kept for debugging)
+    obs_ref: ObsRef
+    action_ids: List[int]
+    log_prob: float              # rollout-time behavior log-prob from generate path
     reward: float
     done: bool
+    value_pred: float
+    rollout_env_id: int = 0
+    log_prob_source: str = "unknown"
     reward_info: Dict[str, float] = field(default_factory=dict)
     chunk_seq_words: List[str] = field(default_factory=list)
-    # e.g. ["forward", "left", "right"] — full action chunk generated
-    chunk_idx: int = 0
-    # position of action_id within chunk_seq_words
+    executed_action_count: int = 0
+
+
+@dataclass
+class ActiveChunk:
+    obs_ref: ObsRef
+    value_pred: float
+    rollout_env_id: int
+    log_prob_source: str
+    chunk_seq_words: List[str]
+    action_ids: List[int] = field(default_factory=list)
+    log_prob: float = 0.0
+    reward: float = 0.0
+    reward_info: Dict[str, float] = field(default_factory=dict)
 
 
 class RolloutBuffer:
@@ -116,7 +174,7 @@ class RolloutBuffer:
 # PPO Trainer
 # ---------------------------------------------------------------------------
 
-class PPONavTrainer:
+class PPONavTrainer(HabitatPPOTrainer):
     """PPO trainer for Uni-NaVid RL fine-tuning.
 
     Parameters
@@ -126,7 +184,9 @@ class PPONavTrainer:
     env_factory : callable
         ``env_factory()`` → NavRLEnv.  Called once at startup.
     lr : float
-        Learning rate (applied to all trainable params).
+        Backbone learning rate.
+    value_head_lr_mult : float
+        Value-head LR multiplier relative to backbone LR.
     clip_eps : float
         PPO clip epsilon.
     entropy_coef : float
@@ -172,8 +232,10 @@ class PPONavTrainer:
         self,
         policy,                          # UniNaVIDRLPolicy
         env_factory,                     # callable → NavRLEnv
+        eval_env_factory=None,           # callable → NavRLEnv for post-update eval
         num_envs: int = 1,               # parallel environments (one per GPU)
         lr: float = 3e-5,
+        value_head_lr_mult: float = 10.0,
         clip_eps: float = 0.2,
         entropy_coef: float = 0.01,
         value_coef: float = 0.5,
@@ -196,12 +258,20 @@ class PPONavTrainer:
         video_fps: int = 5,
         video_frame_width: int = 960,
         video_frame_height: int = 480,
+        eval_episodes_per_update: int = 1,
     ) -> None:
         self.policy = policy
         # Create num_envs independent environments
         self.num_envs = num_envs
         self.envs = [env_factory() for _ in range(num_envs)]
+        self.eval_env = (eval_env_factory or env_factory)()
+        self._eval_env_id = num_envs
+        self.eval_episodes_per_update = max(0, int(eval_episodes_per_update))
         self.obs_list: list = [None] * num_envs  # current obs for each env
+        self.obs_refs: List[ObsRef] = []
+        self._env_episode_ids: List[int] = [0] * num_envs
+        self.obs_pool = EpisodeObsPool.get_instance()
+        self.obs_pool.reset()
         self.clip_eps = clip_eps
         self.entropy_coef = entropy_coef
         self.value_coef = value_coef
@@ -229,8 +299,47 @@ class PPONavTrainer:
         if video_save_dir:
             os.makedirs(video_save_dir, exist_ok=True)
 
-        trainable = [p for p in policy.parameters() if p.requires_grad]
-        self.optimizer = AdamW(trainable, lr=lr, weight_decay=0.0)
+        self.base_lr = float(lr)
+        self.value_head_lr_mult = float(value_head_lr_mult)
+        self.value_head_lr = self.base_lr * self.value_head_lr_mult
+
+        named_trainable = [
+            (name, param)
+            for name, param in policy.named_parameters()
+            if param.requires_grad
+        ]
+        if not named_trainable:
+            raise ValueError("No trainable parameters found for optimizer.")
+
+        backbone_params = [
+            param for name, param in named_trainable if not name.startswith("value_head.")
+        ]
+        value_head_params = [
+            param for name, param in named_trainable if name.startswith("value_head.")
+        ]
+
+        param_groups: List[Dict[str, Any]] = []
+        if backbone_params:
+            param_groups.append({"params": backbone_params, "lr": self.base_lr})
+        if value_head_params:
+            param_groups.append({"params": value_head_params, "lr": self.value_head_lr})
+
+        self.optimizer = AdamW(param_groups, weight_decay=0.0)
+        print(
+            "[PPO] Optimizer LR groups: "
+            f"backbone={len(backbone_params)} params @ {self.base_lr:.2e}, "
+            f"value_head={len(value_head_params)} params @ {self.value_head_lr:.2e} "
+            f"(x{self.value_head_lr_mult:.1f})",
+            flush=True,
+        )
+
+        if not value_head_params:
+            print(
+                "[PPO][WARN] No trainable value_head parameters detected; "
+                "differential LR is not applied to value head.",
+                flush=True,
+            )
+
         total_opt_steps = total_updates * ppo_epochs * max(
             1, rollout_steps // (mini_batch_size * grad_accum_steps)
         )
@@ -246,13 +355,27 @@ class PPONavTrainer:
         )
 
         self.buffer = RolloutBuffer()
+        self._rollout_obs_key = "policy_dummy"
+        self._rollout_observation_space = gym_spaces.Dict({
+            self._rollout_obs_key: gym_spaces.Box(
+                low=0.0, high=1.0, shape=(1,), dtype=np.float32
+            )
+        })
+        self._rollout_action_space = gym_spaces.Discrete(4)
+        self.rollout_storage: Optional[RolloutStorage] = None
+        self._hf_export_on_train_end = False
+        self._hf_export_dir: Optional[str] = None
         self._global_step = 0
         self._episode_count = 0
         self._episode_rewards: List[float] = []
         self._episode_successes: List[float] = []
         self._episode_spls: List[float] = []
+        self._eval_episode_rewards: List[float] = []
+        self._eval_episode_successes: List[float] = []
+        self._eval_episode_spls: List[float] = []
         self._update_metrics: List[Dict[str, Any]] = []
         self._start_update_idx: int = 0   # overwritten by _auto_resume
+        self._resume_rollout_state: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
     # Checkpoint / resume helpers
@@ -275,6 +398,9 @@ class PPONavTrainer:
             "episode_rewards": self._episode_rewards[-500:],   # keep last 500
             "episode_successes": self._episode_successes[-500:],
             "episode_spls": self._episode_spls[-500:],
+            "eval_episode_rewards": self._eval_episode_rewards[-500:],
+            "eval_episode_successes": self._eval_episode_successes[-500:],
+            "eval_episode_spls": self._eval_episode_spls[-500:],
             "opt_step_count": self._opt_step_count,  # for scheduler state recovery
             # Per-update metrics history; enables post-hoc analysis without
             # retaining huge training.log files.
@@ -286,6 +412,23 @@ class PPONavTrainer:
                    os.path.join(ckpt_dir, "optimizer.pt"))
         torch.save(self.scheduler.state_dict(),
                    os.path.join(ckpt_dir, "scheduler.pt"))
+        torch.save(
+            {
+                "obs_pool_state": self.obs_pool.state_dict(),
+                "env_episode_ids": list(self._env_episode_ids),
+                "obs_refs": [
+                    {
+                        "env_id": int(obs_ref.env_id),
+                        "episode_id": int(obs_ref.episode_id),
+                        "obs_id": int(obs_ref.obs_id),
+                    }
+                    for obs_ref in self.obs_refs
+                ],
+                "obs_list": self.obs_list,
+                "policy_rollout_state": self.policy.get_rollout_state(),
+            },
+            os.path.join(ckpt_dir, "rollout_state.pt"),
+        )
 
     def _auto_resume(self) -> None:
         """If a checkpoint exists in save_dir, load it and restore all state."""
@@ -306,20 +449,46 @@ class PPONavTrainer:
         self._episode_rewards = state.get("episode_rewards", [])
         self._episode_successes = state.get("episode_successes", [])
         self._episode_spls = state.get("episode_spls", [])
+        self._eval_episode_rewards = state.get("eval_episode_rewards", [])
+        self._eval_episode_successes = state.get("eval_episode_successes", [])
+        self._eval_episode_spls = state.get("eval_episode_spls", [])
         self._update_metrics = state.get("update_metrics", [])
         self._opt_step_count = state.get("opt_step_count", self._warmup_steps + 1)
+        rollout_state_path = os.path.join(ckpt, "rollout_state.pt")
+        if os.path.exists(rollout_state_path):
+            self._resume_rollout_state = torch.load(
+                rollout_state_path,
+                map_location="cpu",
+            )
         # Restore optimizer
         opt_path = os.path.join(ckpt, "optimizer.pt")
+        optimizer_loaded = False
         if os.path.exists(opt_path):
-            self.optimizer.load_state_dict(
-                torch.load(opt_path, map_location=self.policy.device_str)
-            )
+            try:
+                self.optimizer.load_state_dict(
+                    torch.load(opt_path, map_location=self.policy.device_str)
+                )
+                optimizer_loaded = True
+            except ValueError as exc:
+                logger.warning(
+                    "[PPO] Optimizer state not loaded (likely param-group mismatch): %s. "
+                    "Continuing with fresh optimizer state.",
+                    exc,
+                )
         # Restore scheduler (transformers scheduler is fully compatible)
         sch_path = os.path.join(ckpt, "scheduler.pt")
         if os.path.exists(sch_path):
-            self.scheduler.load_state_dict(
-                torch.load(sch_path, map_location=self.policy.device_str)
-            )
+            try:
+                if optimizer_loaded:
+                    self.scheduler.load_state_dict(
+                        torch.load(sch_path, map_location=self.policy.device_str)
+                    )
+                else:
+                    logger.warning(
+                        "[PPO] Scheduler state not loaded because optimizer state was skipped."
+                    )
+            except Exception as exc:
+                logger.warning("[PPO] Failed to load scheduler state: %s", exc)
         logger.info(
             "[PPO] Resumed: update=%d  global_step=%d  episodes=%d",
             self._start_update_idx, self._global_step, self._episode_count,
@@ -354,18 +523,246 @@ class PPONavTrainer:
             except Exception as exc:
                 logger.warning("[PPO] Failed to prune %s: %s", d, exc)
 
+    def _rollout_horizon(self) -> int:
+        return max(1, math.ceil(self.rollout_steps / self.num_envs))
+
+    def _dummy_observation_batch(self) -> Dict[str, torch.Tensor]:
+        return {
+            self._rollout_obs_key: torch.zeros(
+                (self.num_envs, 1), dtype=torch.float32
+            )
+        }
+
+    def _build_rollout_storage(self) -> RolloutStorage:
+        storage = RolloutStorage(
+            numsteps=self._rollout_horizon(),
+            num_envs=self.num_envs,
+            observation_space=self._rollout_observation_space,
+            action_space=self._rollout_action_space,
+            recurrent_hidden_state_size=1,
+            num_recurrent_layers=1,
+            is_double_buffered=False,
+        )
+        storage.insert_first_observations(self._dummy_observation_batch())
+        return storage
+
+    def _predict_values_for_obs_batch(self, obs_refs: List[ObsRef]) -> np.ndarray:
+        if not obs_refs:
+            return np.zeros(0, dtype=np.float32)
+
+        obs_batch = self.obs_pool.get_obs_batch(obs_refs, use_behavior_history=False)
+        action_batch = torch.zeros(
+            len(obs_batch), dtype=torch.long, device=self.policy.device_str
+        )
+        with torch.no_grad():
+            fwd = self.policy.forward_with_grad(
+                obs_batch,
+                action_batch,
+                chunk_seq_words_batch=None,
+                chunk_idx_batch=None,
+                return_value=True,
+                verbose=False,
+            )
+        values = fwd.get("values")
+        if values is None:
+            return np.zeros(len(obs_batch), dtype=np.float32)
+        return values.detach().float().cpu().numpy().astype(np.float32, copy=False)
+
+    def _flatten_rollout_storage(self, key: str, current_steps: int) -> np.ndarray:
+        if self.rollout_storage is None:
+            raise RuntimeError("[PPO] RolloutStorage is not initialized")
+        tensor = self.rollout_storage.buffers[key][:current_steps]
+        return tensor.reshape(-1).detach().cpu().numpy().astype(np.float32, copy=False)
+
+    def _format_bytes(self, num_bytes: int) -> str:
+        units = ["B", "KiB", "MiB", "GiB", "TiB"]
+        value = float(max(0, int(num_bytes)))
+        unit_idx = 0
+        while value >= 1024.0 and unit_idx < len(units) - 1:
+            value /= 1024.0
+            unit_idx += 1
+        return f"{value:.2f}{units[unit_idx]}"
+
+    def _count_action_words(self, chunk_seq_words: List[str]) -> int:
+        return sum(1 for word in chunk_seq_words if word != "<eos>")
+
+    def _finalize_active_chunk(
+        self,
+        active_chunk: ActiveChunk,
+        *,
+        done: bool,
+    ) -> Transition:
+        return Transition(
+            obs_ref=active_chunk.obs_ref,
+            action_ids=list(active_chunk.action_ids),
+            log_prob=float(active_chunk.log_prob),
+            reward=float(active_chunk.reward),
+            done=bool(done),
+            value_pred=float(active_chunk.value_pred),
+            rollout_env_id=int(active_chunk.rollout_env_id),
+            log_prob_source=str(active_chunk.log_prob_source),
+            reward_info=dict(active_chunk.reward_info),
+            chunk_seq_words=list(active_chunk.chunk_seq_words),
+            executed_action_count=int(len(active_chunk.action_ids)),
+        )
+
+    def _compute_chunk_returns_and_advantages(
+        self,
+        transitions: List[Transition],
+        bootstrap_values_by_env: Dict[int, float],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if not transitions:
+            return (
+                np.zeros(0, dtype=np.float32),
+                np.zeros(0, dtype=np.float32),
+            )
+
+        returns = np.zeros(len(transitions), dtype=np.float32)
+        advantages = np.zeros(len(transitions), dtype=np.float32)
+        transition_indices_by_env: Dict[int, List[int]] = defaultdict(list)
+        for idx, transition in enumerate(transitions):
+            transition_indices_by_env[int(transition.rollout_env_id)].append(idx)
+
+        for env_id, indices in transition_indices_by_env.items():
+            gae = 0.0
+            next_value = float(bootstrap_values_by_env.get(int(env_id), 0.0))
+            for idx in reversed(indices):
+                transition = transitions[idx]
+                done = float(transition.done)
+                delta = (
+                    float(transition.reward)
+                    + self.gamma * next_value * (1.0 - done)
+                    - float(transition.value_pred)
+                )
+                gae = delta + self.gamma * self.gae_lambda * (1.0 - done) * gae
+                advantages[idx] = gae
+                returns[idx] = gae + float(transition.value_pred)
+                next_value = float(transition.value_pred)
+
+        return returns, advantages
+
+    def _log_obs_pool_stats(
+        self,
+        *,
+        stage: str,
+        update_idx: Optional[int] = None,
+    ) -> None:
+        stats = self.obs_pool.get_stats()
+        prefix = f"[ObsPool][{stage}]"
+        if update_idx is not None:
+            prefix += f"[update {update_idx}]"
+
+        logger.info(
+            "%s envs=%d episodes=%d obs=%d frames=%d approx_rgb_mem=%s",
+            prefix,
+            stats["active_envs"],
+            stats["active_episodes"],
+            stats["total_obs"],
+            stats["total_frames"],
+            self._format_bytes(stats["total_frame_bytes"]),
+        )
+
+        episode_summaries = [
+            (
+                f"env{item['env_id']}:ep{item['episode_id']}"
+                f"(obs={item['obs_count']},frames={item['frame_count']},"
+                f"mem={self._format_bytes(item['frame_bytes'])})"
+            )
+            for item in stats["per_episode"]
+        ]
+        if episode_summaries:
+            logger.info("%s active episodes -> %s", prefix, " | ".join(episode_summaries))
+        else:
+            logger.info("%s active episodes -> none", prefix)
+
+    def _log_trainable_modules_and_lrs(self) -> None:
+        """Log all trainable modules and their effective learning rates."""
+        param_to_lr: Dict[int, float] = {}
+        for group in self.optimizer.param_groups:
+            group_lr = float(group.get("lr", 0.0))
+            for param in group.get("params", []):
+                param_to_lr[id(param)] = group_lr
+
+        module_stats: Dict[str, Dict[str, Any]] = {}
+        unmapped: List[str] = []
+        total_trainable_params = 0
+
+        for name, param in self.policy.named_parameters():
+            if not param.requires_grad:
+                continue
+            lr = param_to_lr.get(id(param), None)
+            if lr is None:
+                unmapped.append(name)
+                continue
+
+            module_name = name.rsplit(".", 1)[0] if "." in name else name
+            stat = module_stats.setdefault(
+                module_name,
+                {"lrs": set(), "numel": 0, "param_count": 0},
+            )
+            stat["lrs"].add(lr)
+            stat["numel"] += int(param.numel())
+            stat["param_count"] += 1
+            total_trainable_params += int(param.numel())
+
+        print("[PPO] ===== Trainable modules + learning rates =====", flush=True)
+        print(
+            f"[PPO] Trainable modules: {len(module_stats)}, "
+            f"trainable params: {total_trainable_params}",
+            flush=True,
+        )
+
+        for module_name in sorted(module_stats.keys()):
+            stat = module_stats[module_name]
+            lrs_sorted = sorted(stat["lrs"])
+            if len(lrs_sorted) == 1:
+                lr_repr = f"{lrs_sorted[0]:.2e}"
+            else:
+                lr_repr = ",".join(f"{lr:.2e}" for lr in lrs_sorted)
+            print(
+                f"[PPO][LR] {module_name} | lr={lr_repr} | "
+                f"params={stat['numel']} tensors={stat['param_count']}",
+                flush=True,
+            )
+
+        if unmapped:
+            print(
+                f"[PPO][WARN] {len(unmapped)} trainable parameters were not found "
+                "in optimizer groups.",
+                flush=True,
+            )
+            for name in unmapped:
+                print(f"[PPO][LR][unmapped] {name}", flush=True)
+        print("[PPO] =============================================", flush=True)
+
     # ------------------------------------------------------------------
     # Main training loop
     # ------------------------------------------------------------------
 
     def train(self) -> None:
         """Full PPO training loop."""
-        # Auto-resume from the latest checkpoint if one exists.
         self._auto_resume()
+        self._log_trainable_modules_and_lrs()
+        if self._resume_rollout_state is not None:
+            logger.warning(
+                "[PPO] Found saved rollout_state.pt, but exact in-progress episode "
+                "resume also requires environment simulator state. Starting a fresh "
+                "rollout context for the environments while keeping model/optimizer "
+                "checkpoint state."
+            )
 
-        # Reset all envs
+        self.obs_pool.reset()
         self.obs_list = [env.reset() for env in self.envs]
-        # Debug: log observation summary + dump first RGB frame per env.
+        self._env_episode_ids = [0] * self.num_envs
+        self.obs_refs = [
+            self.obs_pool.add_obs(
+                env_id=i,
+                episode_id=self._env_episode_ids[i],
+                obs=obs,
+            )
+            for i, obs in enumerate(self.obs_list)
+        ]
+        self._log_obs_pool_stats(stage="init")
         debug_dir = os.path.join(self.save_dir, "obs_debug")
         os.makedirs(debug_dir, exist_ok=True)
         for i, obs in enumerate(self.obs_list):
@@ -392,9 +789,8 @@ class PPONavTrainer:
                     logger.info("[debug] saved env%d first frame -> %s", i, out_path)
                 except Exception as exc:
                     logger.exception("[debug] failed to save env%d first frame: %s", i, exc)
-        
+
         for i in range(self.num_envs):
-            # Ensure rollout model caches and histories are clean before step 0.
             self.policy.reset_pending(env_id=i)
             self._maybe_start_recording(env_idx=i)
         ep_rewards = [0.0] * self.num_envs
@@ -404,7 +800,7 @@ class PPONavTrainer:
             t0 = time.time()
             # ---- Rollout collection phase --------------------------------
             self.buffer.clear()
-            env_buffers = [RolloutBuffer() for _ in range(self.num_envs)]
+            self.rollout_storage = None
             self.policy.eval()   # keep BN/Dropout in eval during rollout
 
             ep_rewards_this_update: List[float] = []
@@ -412,6 +808,9 @@ class PPONavTrainer:
             ep_spls_this_update: List[float] = []
 
             steps_collected = 0
+            rollout_transitions: List[Transition] = []
+            completed_episode_ids: Dict[int, set] = defaultdict(set)
+            active_chunks: List[Optional[ActiveChunk]] = [None] * self.num_envs
             while steps_collected < self.rollout_steps:
                 # Sync global step to reward calculators (via subprocess-safe method)
                 for env in self.envs:
@@ -434,6 +833,20 @@ class PPONavTrainer:
                         for i in range(self.num_envs)
                     ]
 
+                chunk_start_env_ids = [
+                    i for i, (_, _, _, chunk_idx) in enumerate(actions)
+                    if int(chunk_idx) == 0
+                ]
+                chunk_start_values_by_env: Dict[int, float] = {}
+                if chunk_start_env_ids:
+                    chunk_start_values = self._predict_values_for_obs_batch(
+                        [self.obs_refs[i] for i in chunk_start_env_ids]
+                    )
+                    chunk_start_values_by_env = {
+                        env_id: float(value)
+                        for env_id, value in zip(chunk_start_env_ids, chunk_start_values)
+                    }
+
                 # Step all envs in parallel (CPU-bound Habitat simulation)
                 def _step(args):
                     i, (action_id, *_) = args
@@ -442,39 +855,80 @@ class PPONavTrainer:
                 with ThreadPoolExecutor(max_workers=self.num_envs) as ex:
                     results = list(ex.map(_step, enumerate(actions)))
 
-                # Process transitions
+                # Process transitions in the same step-major order as RolloutStorage.
                 for i, ((action_id, log_prob, chunk_words, chunk_idx),
-                         (next_obs, reward, done, info)) in enumerate(
-                             zip(actions, results)):
-                    env_buffers[i].add(
-                        Transition(
-                            obs=self.obs_list[i],
-                            action_id=action_id,
-                            log_prob=log_prob,
-                            reward=reward,
-                            done=done,
-                            reward_info={k: v for k, v in info.items()
-                                         if k.startswith("r_")},
-                            chunk_seq_words=chunk_words,
-                            chunk_idx=chunk_idx,
+                        (next_obs, reward, done, info)) in enumerate(zip(actions, results)):
+                    if int(chunk_idx) == 0:
+                        if active_chunks[i] is not None:
+                            raise RuntimeError(
+                                f"[PPO] Encountered new chunk for env {i} before finalizing the previous chunk."
+                            )
+                        active_chunks[i] = ActiveChunk(
+                            obs_ref=self.obs_refs[i],
+                            value_pred=float(chunk_start_values_by_env[i]),
+                            rollout_env_id=i,
+                            log_prob_source=str(self.obs_list[i].get("_logprob_source", "unknown")),
+                            chunk_seq_words=list(chunk_words),
+                            reward_info={},
                         )
-                    )
+
+                    active_chunk = active_chunks[i]
+                    if active_chunk is None:
+                        raise RuntimeError(
+                            f"[PPO] Missing active chunk for env {i} at global_step={self._global_step}."
+                        )
+
+                    active_chunk.action_ids.append(int(action_id))
+                    active_chunk.log_prob += float(log_prob)
+                    active_chunk.reward += float(reward)
                     ep_rewards[i] += reward
                     for k, v in info.items():
                         if k.startswith("r_"):
+                            active_chunk.reward_info[k] = (
+                                float(active_chunk.reward_info.get(k, 0.0)) + float(v)
+                            )
                             ep_breakdowns[i][k] += float(v)
 
-                    action_name = {0:"stop",1:"forward",2:"left",3:"right"}.get(action_id, "?")
+                    action_name = {0: "stop", 1: "forward", 2: "left", 3: "right"}.get(action_id, "?")
                     breakdown_str = "  ".join(
                         f"{k}={v:+.4f}" for k, v in sorted(info.items())
                         if k.startswith("r_") and not (k == "r_success" and v == 0.0)
                     )
+                    diag_str = (
+                        f"value_max={float(info.get('value_max', 0.0)):.4f}  "
+                        f"frontier_mode={info.get('frontier_mode', 'none')}  "
+                        f"frontier_std={float(info.get('frontier_std_value', 0.0)):.4f}  "
+                        f"max_to_mean={float(info.get('frontier_max_to_mean', 1.0)):.4f}  "
+                        f"target_mode={info.get('target_detection_mode', 'id')}  "
+                        f"target_det={int(bool(info.get('target_detected', False)))}  "
+                        f"target_src={info.get('target_detected_source', 'none')}  "
+                        f"target_px={int(info.get('target_visible_pixels', 0))}  "
+                        f"target_phase={int(bool(info.get('target_phase_active', False)))}"
+                    )
+                    sampling_cfg = self.obs_list[i].get("_sampling_config", {})
+                    sampling_str = (
+                        f"do_sample={int(bool(sampling_cfg.get('do_sample', False)))}  "
+                        f"temperature={float(sampling_cfg.get('temperature', 1.0)):.3f}  "
+                        f"top_k={sampling_cfg.get('top_k', 'None')}  "
+                        f"top_p={sampling_cfg.get('top_p', 'None')}  "
+                        f"repetition_penalty={sampling_cfg.get('repetition_penalty', 'None')}"
+                    )
+                    logprob_str = f"logprob={float(log_prob):+.4f}"
                     print(
                         f"  [step {self._global_step:6d}|e{i}] ep={self._episode_count:4d}  "
-                        f"act={action_name:<7s}  r={reward:+.4f}  |  {breakdown_str}"
+                        f"act={action_name:<7s}  r={reward:+.4f}  |  {diag_str}  |  {sampling_str}  |  {logprob_str}  |  {breakdown_str}"
+                    )
+
+                    chunk_complete = (
+                        len(active_chunk.action_ids)
+                        >= self._count_action_words(active_chunk.chunk_seq_words)
                     )
 
                     if done:
+                        rollout_transitions.append(
+                            self._finalize_active_chunk(active_chunk, done=True)
+                        )
+                        active_chunks[i] = None
                         saved = self.envs[i].stop_recording()
                         if saved:
                             logger.info("[video] saved → %s", saved)
@@ -482,22 +936,20 @@ class PPONavTrainer:
                         success = bool(info.get("success", False))
                         spl = float(info.get("spl", 0.0))
                         _col = info.get("collisions", {})
-                        collision_count = (
-                            int(_col.get("count", 0)) if isinstance(_col, dict) else 0
-                        )
+                        collision_count = int(_col.get("count", 0)) if isinstance(_col, dict) else 0
                         bdstr = "  ".join(
                             f"{k}={v:+.4f}" for k, v in sorted(ep_breakdowns[i].items())
                         )
                         print(
-                            f"\n{'='*70}\n"
+                            f"\n{'=' * 70}\n"
                             f"[Episode {self._episode_count:4d}|env{i}]  "
-                            f"steps={info.get('step','?'):>3}  "
+                            f"steps={info.get('step', '?'):>3}  "
                             f"total_reward={ep_rewards[i]:+.3f}  "
                             f"success={str(success):<5}  "
                             f"SPL={spl:.4f}  "
                             f"collisions={collision_count}\n"
                             f"  reward breakdown: {bdstr}\n"
-                            f"{'='*70}\n"
+                            f"{'=' * 70}\n"
                         )
                         ep_rewards_this_update.append(ep_rewards[i])
                         ep_successes_this_update.append(float(success))
@@ -505,48 +957,57 @@ class PPONavTrainer:
                         ep_rewards[i] = 0.0
                         ep_breakdowns[i] = defaultdict(float)
                         self._episode_count += 1
+                        completed_episode_ids[i].add(self._env_episode_ids[i])
+                        self._env_episode_ids[i] += 1
                         self.obs_list[i] = self.envs[i].reset()
+                        self.obs_refs[i] = self.obs_pool.add_obs(
+                            env_id=i,
+                            episode_id=self._env_episode_ids[i],
+                            obs=self.obs_list[i],
+                        )
                         self.policy.reset_pending(env_id=i)
                         self._maybe_start_recording(env_idx=i)
                     else:
                         self.obs_list[i] = next_obs
+                        self.obs_refs[i] = self.obs_pool.add_obs(
+                            env_id=i,
+                            episode_id=self._env_episode_ids[i],
+                            obs=next_obs,
+                        )
+                        if chunk_complete:
+                            rollout_transitions.append(
+                                self._finalize_active_chunk(active_chunk, done=False)
+                            )
+                            active_chunks[i] = None
 
                 steps_collected += self.num_envs
                 self._global_step += self.num_envs
 
-            # ---- Estimate values for GAE (per-environment) --------------
-            merged_transitions: List[Transition] = []
-            returns_chunks: List[np.ndarray] = []
-            advantage_chunks: List[np.ndarray] = []
-            value_pred_chunks: List[np.ndarray] = []
-
-            for env_idx, env_buffer in enumerate(env_buffers):
-                if len(env_buffer) == 0:
+            for i, active_chunk in enumerate(active_chunks):
+                if active_chunk is None:
                     continue
-
-                values = self._batch_values(
-                    env_buffer.transitions,
-                    bootstrap_obs=self.obs_list[env_idx],
+                rollout_transitions.append(
+                    self._finalize_active_chunk(active_chunk, done=False)
                 )
-                env_returns, env_advantages = env_buffer.compute_returns_and_advantages(
-                    values, self.gamma, self.gae_lambda
-                )
+                self.policy.clear_pending_chunk(env_id=i)
+                active_chunks[i] = None
 
-                merged_transitions.extend(env_buffer.transitions)
-                returns_chunks.append(env_returns.astype(np.float32, copy=False))
-                advantage_chunks.append(env_advantages.astype(np.float32, copy=False))
-                value_pred_chunks.append(values[:-1].astype(np.float32, copy=False))
-
-            # Flatten back to 1D arrays/lists for unchanged PPO minibatch code.
-            self.buffer.transitions = merged_transitions
-            if returns_chunks:
-                returns = np.concatenate(returns_chunks, axis=0)
-                advantages = np.concatenate(advantage_chunks, axis=0)
-                value_preds = np.concatenate(value_pred_chunks, axis=0)
-            else:
-                returns = np.zeros(0, dtype=np.float32)
-                advantages = np.zeros(0, dtype=np.float32)
-                value_preds = np.zeros(0, dtype=np.float32)
+            bootstrap_values_arr = self._predict_values_for_obs_batch(self.obs_refs)
+            bootstrap_values_by_env = {
+                env_id: float(value)
+                for env_id, value in enumerate(bootstrap_values_arr)
+            }
+            self.obs_pool.finalize_transition_histories(rollout_transitions)
+            self.buffer.transitions = rollout_transitions
+            self._log_obs_pool_stats(stage="post_rollout", update_idx=update_idx + 1)
+            returns, advantages = self._compute_chunk_returns_and_advantages(
+                self.buffer.transitions,
+                bootstrap_values_by_env,
+            )
+            value_preds = np.asarray(
+                [float(t.value_pred) for t in self.buffer.transitions],
+                dtype=np.float32,
+            )
 
             # Critic quality metric on the rollout batch before PPO updates.
             # explained_variance = 1 - Var(returns - value_preds) / Var(returns)
@@ -567,15 +1028,17 @@ class PPONavTrainer:
             adv_mean, adv_std = advantages.mean(), advantages.std() + 1e-8
             advantages = (advantages - adv_mean) / adv_std
 
-            # Recompute old log-probs using the SAME scoring path as new
-            # log-probs (forward_with_grad / _forward_single), before any
-            # optimizer step of this PPO update. This removes mismatch between
-            # rollout-time lp extraction and update-time lp extraction.
-            old_logprobs = self._compute_aligned_old_logprobs(self.buffer.transitions)
+            # Use the rollout-time behavior log-probs directly as PPO old_logprobs.
+            # These were recovered from generate().scores under the actual
+            # logits_processor / temperature sampling path used to execute actions.
+            old_logprobs = np.asarray(
+                [float(t.log_prob) for t in self.buffer.transitions],
+                dtype=np.float32,
+            )
 
             # ---- PPO update phase ---------------------------------------
             self.policy.train()
-            policy_losses, value_losses, entropies = [], [], []
+            policy_losses, value_values, entropies = [], [], []
             approx_kls, clip_fracs = [], []
 
             for epoch in range(self.ppo_epochs):
@@ -594,11 +1057,15 @@ class PPONavTrainer:
                 for mb_start in range(0, len(indices), self.mini_batch_size):
                     mb_idx = indices[mb_start: mb_start + self.mini_batch_size]
                     mb_transitions = [self.buffer.transitions[i] for i in mb_idx]
+                    obs_batch = self.obs_pool.get_obs_batch(
+                        [t.obs_ref for t in mb_transitions],
+                        use_behavior_history=True,
+                    )
 
                     missing_hist = [
-                        i for i, t in enumerate(mb_transitions)
-                        if not isinstance(t.obs, dict)
-                        or "_rgb_history" not in t.obs
+                        i for i, obs in enumerate(obs_batch)
+                        if not isinstance(obs, dict)
+                        or "_rgb_history" not in obs
                     ]
                     if missing_hist:
                         raise RuntimeError(
@@ -610,23 +1077,17 @@ class PPONavTrainer:
                         )
 
                     empty_hist = [
-                        i for i, t in enumerate(mb_transitions)
-                        if t.chunk_idx > 0 and len(t.obs.get("_rgb_history", [])) == 0
+                        i for i, (t, obs) in enumerate(zip(mb_transitions, obs_batch))
+                        if t.executed_action_count > 0 and len(obs.get("_rgb_history", [])) == 0
                     ]
                     if empty_hist:
                         raise RuntimeError(
-                            "[PPO] Empty _rgb_history for chunk_idx>0 transitions "
+                            "[PPO] Empty _rgb_history for chunk transitions "
                             f"at update={update_idx + 1}, mb_start={mb_start}, "
                             f"mb_indices={empty_hist}. "
-                            "Chunked actions must reuse the behavior-observation "
-                            "snapshot used during rollout."
+                            "Chunked actions must reuse the rollout observation snapshot."
                         )
 
-                    obs_batch = [t.obs for t in mb_transitions]
-                    action_batch = torch.tensor(
-                        [t.action_id for t in mb_transitions],
-                        dtype=torch.long, device=self.policy.device_str
-                    )
                     old_lp = torch.tensor(
                         old_logprobs[mb_idx],
                         dtype=torch.float32, device=self.policy.device_str
@@ -640,11 +1101,12 @@ class PPONavTrainer:
                         device=self.policy.device_str
                     )
 
-                    fwd = self.policy.forward_with_grad(
-                        obs_batch, action_batch,
+                    fwd = self.policy.forward_chunks_with_grad(
+                        obs_batch,
                         chunk_seq_words_batch=[t.chunk_seq_words for t in mb_transitions],
-                        chunk_idx_batch=[t.chunk_idx for t in mb_transitions],
+                        executed_action_counts=[t.executed_action_count for t in mb_transitions],
                         return_value=True,
+                        verbose=False,
                     )
                     new_lp = fwd["logprobs"]       # (B,)
                     ent = fwd["entropy"]            # (B,)
@@ -653,17 +1115,17 @@ class PPONavTrainer:
                     def _raise_nonfinite(name: str, tensor: torch.Tensor) -> None:
                         nan_cnt = int(torch.isnan(tensor).sum().item())
                         inf_cnt = int(torch.isinf(tensor).sum().item())
-                        chunk_idxs = [int(t.chunk_idx) for t in mb_transitions]
+                        chunk_sizes = [int(t.executed_action_count) for t in mb_transitions]
                         hist_lens = [
-                            len(t.obs.get("_rgb_history", []))
-                            if isinstance(t.obs, dict) and t.obs.get("_rgb_history") is not None
+                            len(obs.get("_rgb_history", []))
+                            if isinstance(obs, dict) and obs.get("_rgb_history") is not None
                             else 0
-                            for t in mb_transitions
+                            for obs in obs_batch
                         ]
                         raise RuntimeError(
                             f"[PPO] Non-finite {name} at update={update_idx + 1}, "
                             f"mb_start={mb_start}: nan={nan_cnt}, inf={inf_cnt}, "
-                            f"shape={tuple(tensor.shape)} | chunk_idx={chunk_idxs}, "
+                            f"shape={tuple(tensor.shape)} | chunk_size={chunk_sizes}, "
                             f"rgb_hist_len={hist_lens}"
                         )
 
@@ -690,6 +1152,10 @@ class PPONavTrainer:
                         clip_frac_mb = ((ratio - 1.0).abs() > self.clip_eps).float().mean()
                         approx_kls.append(float(approx_kl_mb.item()))
                         clip_fracs.append(float(clip_frac_mb.item()))
+                        delta_vals = log_ratio.detach().float().cpu()
+                        sample_vals = ", ".join(
+                            f"{float(v):+.4f}" for v in delta_vals[: min(4, delta_vals.numel())]
+                        )
 
                     surr1 = ratio * adv_batch
                     surr2 = torch.clamp(ratio, 1.0 - self.clip_eps,
@@ -722,7 +1188,7 @@ class PPONavTrainer:
                     loss.backward()
 
                     policy_losses.append(policy_loss.item())
-                    value_losses.append(value_loss.item() if vals is not None else 0.0)
+                    value_values.append(vals.mean().item() if vals is not None else 0.0)
                     entropies.append(ent.mean().item())
 
                     accum_count += 1
@@ -773,6 +1239,29 @@ class PPONavTrainer:
             # Switch all rollout models back to eval mode (run_type already
             # reset per-env, but policy.train() may have flipped flags)
             self.policy.eval()
+            self.obs_pool.clear_episodes(completed_episode_ids)
+            self._log_obs_pool_stats(stage="post_clear", update_idx=update_idx + 1)
+
+            eval_rewards: List[float] = []
+            eval_successes: List[float] = []
+            eval_spls: List[float] = []
+            eval_steps: List[int] = []
+            for _ in range(self.eval_episodes_per_update):
+                eval_metrics = self._run_eval_episode(update_idx + 1)
+                eval_rewards.append(float(eval_metrics["reward"]))
+                eval_successes.append(float(eval_metrics["success"]))
+                eval_spls.append(float(eval_metrics["spl"]))
+                eval_steps.append(int(eval_metrics["steps"]))
+
+            if eval_rewards:
+                self._eval_episode_rewards.extend(eval_rewards)
+                self._eval_episode_successes.extend(eval_successes)
+                self._eval_episode_spls.extend(eval_spls)
+
+            eval_reward_mean = float(np.mean(eval_rewards)) if eval_rewards else 0.0
+            eval_success_mean = float(np.mean(eval_successes)) if eval_successes else 0.0
+            eval_spl_mean = float(np.mean(eval_spls)) if eval_spls else 0.0
+            eval_steps_mean = float(np.mean(eval_steps)) if eval_steps else 0.0
 
             # ---- Logging ------------------------------------------------
             if ep_rewards_this_update:
@@ -785,11 +1274,33 @@ class PPONavTrainer:
             recent_spl = self._episode_spls[-20:]
             elapsed = time.time() - t0
             mean_ploss = float(np.mean(policy_losses)) if policy_losses else 0.0
-            mean_vloss = float(np.mean(value_losses)) if value_losses else 0.0
+            mean_v = float(np.mean(value_values)) if value_values else 0.0
             mean_ent   = float(np.mean(entropies)) if entropies else 0.0
             mean_kl    = float(np.mean(approx_kls)) if approx_kls else float("nan")
             mean_clipf = float(np.mean(clip_fracs)) if clip_fracs else float("nan")
-            cur_lr = float(self.scheduler.get_last_lr()[0]) if self.scheduler else 0.0
+            lr_groups = (
+                self.scheduler.get_last_lr()
+                if self.scheduler
+                else [pg["lr"] for pg in self.optimizer.param_groups]
+            )
+            cur_lr_backbone = float(lr_groups[0]) if lr_groups else 0.0
+            cur_lr_value_head = (
+                float(lr_groups[1]) if len(lr_groups) > 1 else cur_lr_backbone
+            )
+            if cur_lr_backbone > 0.0:
+                lr_ratio = cur_lr_value_head / cur_lr_backbone
+            elif cur_lr_value_head == 0.0:
+                lr_ratio = self.value_head_lr_mult
+            else:
+                lr_ratio = float("nan")
+
+            print(
+                f"[PPO][LR][update {update_idx + 1:4d}/{self.total_updates}] "
+                f"backbone={cur_lr_backbone:.2e} "
+                f"value_head={cur_lr_value_head:.2e} "
+                f"ratio={lr_ratio:.2f}",
+                flush=True,
+            )
 
             # Persist this update's summary so logs are optional for analysis.
             self._update_metrics.append({
@@ -803,13 +1314,20 @@ class PPONavTrainer:
                 "mean_reward": float(np.mean(recent_r)) if recent_r else 0.0,
                 "success_rate": float(np.mean(recent_sr)) if recent_sr else 0.0,
                 "mean_SPL": float(np.mean(recent_spl)) if recent_spl else 0.0,
+                "eval_reward": eval_reward_mean,
+                "eval_success_rate": eval_success_mean,
+                "eval_SPL": eval_spl_mean,
+                "eval_steps": eval_steps_mean,
                 "policy_loss": mean_ploss,
-                "value_loss": mean_vloss,
+                "V": mean_v,
                 "entropy": mean_ent,
                 "approx_kl": mean_kl,
                 "clip_frac": mean_clipf,
                 "explained_variance": float(explained_variance),
-                "lr": cur_lr,
+                "lr": cur_lr_backbone,
+                "lr_backbone": cur_lr_backbone,
+                "lr_value_head": cur_lr_value_head,
+                "lr_ratio": float(lr_ratio),
             })
 
             if (update_idx + 1) % self.log_interval == 0:
@@ -824,18 +1342,23 @@ class PPONavTrainer:
                     f"    success_rate = {np.mean(recent_sr) if recent_sr else 0.0:.4f}  "
                     f"({int(sum(recent_sr))}/{len(recent_sr)} episodes)\n"
                     f"    mean_SPL     = {np.mean(recent_spl) if recent_spl else 0.0:.4f}\n"
+                    f"  Eval (after update):\n"
+                    f"    eval_reward  = {eval_reward_mean:+.4f}\n"
+                    f"    eval_success = {eval_success_mean:.4f}\n"
+                    f"    eval_SPL     = {eval_spl_mean:.4f}\n"
+                    f"    eval_steps   = {eval_steps_mean:.1f}\n"
                     f"  Loss (this update):\n"
                     f"    policy_loss  = {mean_ploss:.6f}\n"
-                    f"    value_loss   = {mean_vloss:.6f}\n"
+                    f"    V            = {mean_v:.6f}\n"
                     f"    entropy      = {mean_ent:.6f}\n"
                     f"    approx_kl    = {mean_kl:.6f}\n"
                     f"    clip_frac    = {mean_clipf:.6f}\n"
                     f"    explained_variance = {explained_variance:.6f}\n"
-                    f"    lr           = {cur_lr:.2e}\n"
+                    f"    lr(backbone) = {cur_lr_backbone:.2e}\n"
+                    f"    lr(value_hd) = {cur_lr_value_head:.2e}\n"
                     f"{'#'*70}\n"
                 )
                 print(log_msg)
-                logger.info(log_msg)
 
             if (update_idx + 1) % self.save_interval == 0:
                 logger.info(f"[PPO] Saving checkpoint at update {update_idx + 1} (save_interval={self.save_interval})")
@@ -854,7 +1377,54 @@ class PPONavTrainer:
         self.policy.save_policy(final_dir)
         self._start_update_idx = self.total_updates
         self._save_trainer_state(final_dir)
+
+        if self._hf_export_on_train_end:
+            export_dir = self._hf_export_dir or os.path.join(self.save_dir, "final_hf_pretrained")
+            logger.info("[PPO] Exporting HF-compatible model to %s", export_dir)
+            self.policy.export_hf_pretrained(export_dir)
+
         logger.info("[PPO] Training complete.")
+
+    def _run_eval_episode(self, update_num: int) -> Dict[str, float]:
+        """Run one complete evaluation episode using the current policy."""
+        self.policy.reset_pending(env_id=self._eval_env_id)
+        try:
+            self.eval_env.set_global_step(self._global_step)
+        except Exception:
+            pass
+
+        obs = self.eval_env.reset()
+        done = False
+        total_reward = 0.0
+        steps = 0
+        info: Dict[str, Any] = {}
+
+        while not done:
+            action_id, _, _, _ = self.policy.act(obs, env_id=self._eval_env_id)
+            obs, reward, done, info = self.eval_env.step(action_id)
+            total_reward += float(reward)
+            steps += 1
+            try:
+                self.eval_env.set_global_step(self._global_step)
+            except Exception:
+                pass
+
+        self.policy.reset_pending(env_id=self._eval_env_id)
+        metrics = {
+            "reward": float(total_reward),
+            "success": float(bool(info.get("success", False))),
+            "spl": float(info.get("spl", 0.0)),
+            "steps": float(steps),
+        }
+        logger.info(
+            "[Eval][update %d] reward=%+.4f success=%.0f spl=%.4f steps=%d",
+            update_num,
+            metrics["reward"],
+            metrics["success"],
+            metrics["spl"],
+            int(metrics["steps"]),
+        )
+        return metrics
 
     # ------------------------------------------------------------------
     # Helpers
@@ -890,70 +1460,13 @@ class PPONavTrainer:
     def _batch_values(
         self,
         transitions: List[Transition],
-        bootstrap_obs: Dict,
+        bootstrap_obs_ref: ObsRef,
     ) -> np.ndarray:
         """Compute V(s) for all transitions + bootstrap value; shape (T+1,)."""
         values = np.zeros(len(transitions) + 1, dtype=np.float32)
-        with torch.no_grad():
-            for i, t in enumerate(transitions):
-                _, _, v = self.policy._forward_single(
-                    t.obs, t.action_id, return_value=True,
-                    chunk_seq_words=t.chunk_seq_words,
-                    chunk_idx=t.chunk_idx,
-                )
-                if v is not None:
-                    values[i] = float(v.item())
-            # Bootstrap value for the step after the last collected transition
-            _, _, v_boot = self.policy._forward_single(
-                bootstrap_obs, 0, return_value=True
-            )
-            if v_boot is not None:
-                values[-1] = float(v_boot.item())
+        for i, transition in enumerate(transitions):
+            values[i] = float(transition.value_pred)
+        bootstrap_values = self._predict_values_for_obs_batch([bootstrap_obs_ref])
+        if bootstrap_values.size > 0:
+            values[-1] = float(bootstrap_values[0])
         return values
-
-    def _compute_aligned_old_logprobs(
-        self,
-        transitions: List[Transition],
-    ) -> np.ndarray:
-        """Compute old log-probs with the same scorer used for new log-probs.
-
-        We evaluate every stored transition once (before PPO SGD starts) via
-        policy.forward_with_grad(..., return_value=False) under no_grad mode.
-        This guarantees old/new log-probs are defined by the same constrained
-        token log-prob computation and context handling.
-        """
-        if not transitions:
-            return np.zeros(0, dtype=np.float32)
-
-        old_lp = np.zeros(len(transitions), dtype=np.float32)
-        batch_size = max(1, self.mini_batch_size)
-
-        # Keep module mode unchanged after this helper.
-        was_training = self.policy.training
-        self.policy.train()  # match update-time module mode as closely as possible
-        try:
-            with torch.no_grad():
-                for start in range(0, len(transitions), batch_size):
-                    end = min(start + batch_size, len(transitions))
-                    chunk = transitions[start:end]
-
-                    obs_batch = [t.obs for t in chunk]
-                    action_batch = torch.tensor(
-                        [t.action_id for t in chunk],
-                        dtype=torch.long,
-                        device=self.policy.device_str,
-                    )
-
-                    fwd = self.policy.forward_with_grad(
-                        obs_batch,
-                        action_batch,
-                        chunk_seq_words_batch=[t.chunk_seq_words for t in chunk],
-                        chunk_idx_batch=[t.chunk_idx for t in chunk],
-                        return_value=False,
-                    )
-                    lp = fwd["logprobs"].detach().float().cpu().numpy()
-                    old_lp[start:end] = lp
-        finally:
-            self.policy.train(mode=was_training)
-
-        return old_lp

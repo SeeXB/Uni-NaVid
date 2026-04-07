@@ -166,7 +166,11 @@ class ValueMap(BaseMap):
             py = int(-y * self.pixels_per_meter) + self._episode_pixel_origin[1]
             point_px = (self._value_map.shape[0] - px, py)
             all_values = [
-                pixel_value_within_radius(self._value_map[..., c], point_px, radius_px)
+                pixel_value_within_radius(
+                    self._value_map[..., c],
+                    point_px,
+                    radius_px
+                )
                 for c in range(self._value_channels)
             ]
             if len(all_values) == 1:

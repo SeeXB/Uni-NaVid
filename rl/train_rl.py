@@ -52,6 +52,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s][%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
+    stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
 
@@ -121,6 +122,7 @@ def build_habitat_env(
     seed: int = 0,
     split_num: int = 1,
     split_id: int = 0,
+    fixed_eval_episodes: int = 0,
 ):
     """Construct a Habitat Env from the given config yaml."""
     from habitat import Env
@@ -136,20 +138,35 @@ def build_habitat_env(
         # is never triggered, regardless of what any default yaml sets it to.
         cfg.habitat.simulator.habitat_sim_v0.gpu_gpu = False
 
-    if split_num > 1:
+    if split_num > 1 or fixed_eval_episodes > 0:
         from habitat.datasets import make_dataset
         dataset_cfg = cfg.habitat.dataset
         dataset = make_dataset(id_dataset=dataset_cfg.type, config=dataset_cfg)
         episodes = list(getattr(dataset, "episodes", []))
-        sharded = _shard_episodes(episodes, split_num, split_id)
-        dataset.episodes = sharded
-        logger.info(
-            "Env shard %d/%d: %d/%d episodes",
-            split_id + 1,
-            split_num,
-            len(sharded),
-            len(episodes),
-        )
+        selected = episodes
+
+        if split_num > 1:
+            selected = _shard_episodes(selected, split_num, split_id)
+            logger.info(
+                "Env shard %d/%d: %d/%d episodes",
+                split_id + 1,
+                split_num,
+                len(selected),
+                len(episodes),
+            )
+
+        if fixed_eval_episodes > 0:
+            selected = sorted(selected, key=lambda e: str(getattr(e, "episode_id", "")))
+            if not selected:
+                raise RuntimeError("No episodes available for fixed eval environment.")
+            selected = selected[:fixed_eval_episodes]
+            logger.info(
+                "Fixed eval episodes: %d -> %s",
+                len(selected),
+                [getattr(ep, "episode_id", "unknown") for ep in selected],
+            )
+
+        dataset.episodes = selected
         return Env(config=cfg, dataset=dataset)
 
     return Env(config=cfg)
@@ -182,6 +199,7 @@ class _NavEnvMaker:
         seed: int,
         split_num: int,
         split_id: int,
+        fixed_eval_episodes: int,
     ):
         self.habitat_cfg_path = habitat_cfg_path
         self.sensor_meta      = sensor_meta
@@ -192,6 +210,7 @@ class _NavEnvMaker:
         self.seed             = seed
         self.split_num        = split_num
         self.split_id         = split_id
+        self.fixed_eval_episodes = int(fixed_eval_episodes)
 
     def __call__(self):
         from envs.nav_rl_env import NavRLEnv
@@ -203,6 +222,7 @@ class _NavEnvMaker:
             seed=self.seed,
             split_num=self.split_num,
             split_id=self.split_id,
+            fixed_eval_episodes=self.fixed_eval_episodes,
         )
         text_prompt = self.map_cfg.get(
             "text_prompt", "Seems like there is a target_object ahead."
@@ -228,6 +248,7 @@ def build_env_factory(
     seed: int = 0,
     num_envs: int = 1,
     shard_episodes: bool = False,
+    fixed_eval_episodes: int = 0,
 ):
     from envs.subprocess_env import SubprocessNavEnv
 
@@ -254,6 +275,7 @@ def build_env_factory(
             seed=seed,
             split_num=split_num,
             split_id=split_id,
+            fixed_eval_episodes=fixed_eval_episodes,
         )
         return SubprocessNavEnv(maker, gpu_device_id=egl_gpu)
 
@@ -313,6 +335,7 @@ def main() -> None:
         lora_target_modules=model_cfg.get("lora_target_modules", None),
         num_unfreeze_layers=model_cfg.get("num_unfreeze_layers", 4),
         value_head_dropout=model_cfg.get("value_head_dropout", 0.0),
+        sampling_temperature=model_cfg.get("sampling_temperature", 0.2),
         device=args.device,
         dtype=dtype,
         inference_devices=model_cfg.get("inference_devices", None),
@@ -334,11 +357,26 @@ def main() -> None:
     # ---- PPO Trainer ---
     from trainer.ppo_nav_trainer import PPONavTrainer
 
+    eval_env_factory = build_env_factory(
+        habitat_cfg_path=args.habitat_config,
+        sensor_meta=sensor_meta,
+        reward_cfg=cfg.get("reward", {}),
+        map_cfg=cfg.get("map", {}),
+        max_steps=env_cfg.get("max_steps", 500),
+        map_patch_size=env_cfg.get("map_patch_size", 224),
+        seed=args.seed,
+        num_envs=1,
+        shard_episodes=False,
+        fixed_eval_episodes=ppo_cfg.get("eval_episodes_per_update", 1),
+    )
+
     trainer = PPONavTrainer(
         policy=policy,
         env_factory=env_factory,
+        eval_env_factory=eval_env_factory,
         num_envs=env_cfg.get("num_envs", 1),
         lr=ppo_cfg.get("lr", 3e-5),
+        value_head_lr_mult=ppo_cfg.get("value_head_lr_mult", 10.0),
         clip_eps=ppo_cfg.get("clip_eps", 0.2),
         entropy_coef=ppo_cfg.get("entropy_coef", 0.01),
         value_coef=ppo_cfg.get("value_coef", 0.5),
@@ -362,6 +400,7 @@ def main() -> None:
         video_fps=cfg.get("video", {}).get("fps", 5),
         video_frame_width=cfg.get("video", {}).get("frame_width", 960),
         video_frame_height=cfg.get("video", {}).get("frame_height", 480),
+        eval_episodes_per_update=ppo_cfg.get("eval_episodes_per_update", 1),
     )
 
     logger.info("Starting PPO training …")

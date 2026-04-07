@@ -268,12 +268,17 @@ class EpisodeVideoRecorder:
         ACTION_NAMES = {0: "STOP", 1: "FWD", 2: "LEFT", 3: "RIGHT", 4: "LOOK_UP", 5: "LOOK_DN"}
         act_str = ACTION_NAMES.get(action_id, str(action_id)) if action_id is not None else "?"
 
+        phase = "target" if info.get("target_phase_active") else "frontier"
         lines = [
             f"step={info.get('step', '?')}  act={act_str}",
-            f"r={info.get('r_total', 0.0):.3f}  (v={info.get('r_value', 0.0):.2f} "
-            f"ex={info.get('r_explore', 0.0):.2f} es={info.get('r_esdf', 0.0):.2f})",
-            f"success={'YES' if info.get('success') else 'no'}  "
-            f"dist={info.get('distance_to_goal', 0.0):.2f}m",
+            f"r={info.get('r_total', 0.0):.3f}  (fr={info.get('r_frontier', 0.0):.2f} "
+            f"tg={info.get('r_target', 0.0):.2f} es={info.get('r_esdf', 0.0):.2f})",
+            f"mode={info.get('frontier_mode', '-')}  phase={phase}  "
+            f"tgt={info.get('target_detection_mode', 'id')}",
+            f"dist={info.get('distance_to_goal', 0.0):.2f}m  "
+            f"det={int(bool(info.get('target_detected', False)))}  "
+            f"src={info.get('target_detected_source', 'none')}  "
+            f"px={int(info.get('target_visible_pixels', 0))}",
         ]
 
         x, y0, dy = 6, 22, 18
