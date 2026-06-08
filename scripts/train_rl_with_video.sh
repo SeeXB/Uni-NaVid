@@ -20,17 +20,19 @@ UNINAVID_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RL_DIR="${UNINAVID_DIR}/rl"
 
 # ---- GPU assignment ----------------------------------------------------------
-# Use physical GPU 0 for training and physical GPU 2 for rollout.
+# Use two visible GPUs for training/rollout. Habitat subprocess envs assign
+# EGL devices round-robin across these visible GPUs; policy inference models
+# are controlled separately by INFERENCE_DEVICES.
 # Reordering CUDA_VISIBLE_DEVICES remaps logical ids:
 #   logical cuda:0 -> physical GPU 0 (training)
-#   logical cuda:1 -> physical GPU 2 (rollout)
+#   logical cuda:1 -> physical GPU 1 (rollout)
 export CUDA_VISIBLE_DEVICES=0,1
 NUM_ENVS=2
-INFERENCE_DEVICES="[\"cuda:1\"]"   # rollout model(s), excluding training cuda:0
+INFERENCE_DEVICES="[\"cuda:1\"]"  # env1+ share rollout model(s), excluding training cuda:0
 
 # ---- model -------------------------------------------------------------------
 PREV_MODEL="/mnt/sda/shixiongbo/model_zoo/uninavid-7b-full-224-video-fps-1-grid-2"
-SAVE_DIR="${RL_DIR}/runs/rl-exp1"
+SAVE_DIR="${RL_DIR}/runs/rl-exp2-lora"
 
 # ---- environment -------------------------------------------------------------
 HABITAT_CONFIG="${RL_DIR}/configs/objectnav_hm3d.yaml"
@@ -60,7 +62,7 @@ GAMMA=0.99
 GAE_LAMBDA=0.95
 
 # ---- checkpointing / logging -------------------------------------------------
-SAVE_INTERVAL=50              # save LoRA checkpoint every N PPO updates (for testing; use 100 for training)
+SAVE_INTERVAL=20              # save LoRA checkpoint every N PPO updates (for testing; use 100 for training)
 SAVE_LIMIT=5                  # max saved update_XXXXX checkpoints (FIFO)
 LOG_INTERVAL=1               # print stats every N PPO updates
 

@@ -21,13 +21,14 @@ line using --set key=value (e.g. --set ppo.lr=1e-5).
 from __future__ import annotations
 
 import argparse
+import json
 import logging
-import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
+import numpy as np
 import yaml
 
 # ---- workspace paths -------------------------------------------------------
@@ -98,24 +99,50 @@ def merge_cli_overrides(cfg: Dict, overrides: list) -> Dict:
     return cfg
 
 
+def _episode_key(episode: Any) -> str:
+    scene_id = str(getattr(episode, "scene_id", "unknown_scene"))
+    episode_id = str(getattr(episode, "episode_id", "unknown_episode"))
+    return f"{scene_id}::{episode_id}"
+
+
+def _dataset_tag_from_habitat_config(habitat_cfg_path: str) -> str:
+    return Path(habitat_cfg_path).stem
+
+
+def _load_used_episode_keys(path: str, dataset_tag: str) -> Set[str]:
+    if not path or not os.path.exists(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        logger.warning("Failed to read used episodes file %s: %s", path, exc)
+        return set()
+
+    keys: List[str] = []
+    if isinstance(data, dict):
+        # Preferred format:
+        # {"datasets": {"objectnav_hm3d": {"used_episode_keys": [...]}}}
+        datasets = data.get("datasets")
+        if isinstance(datasets, dict):
+            entry = datasets.get(dataset_tag)
+            if isinstance(entry, dict):
+                v = entry.get("used_episode_keys", [])
+                if isinstance(v, list):
+                    keys = [str(x) for x in v]
+            elif isinstance(entry, list):
+                keys = [str(x) for x in entry]
+        # Backward-compatible format:
+        # {"objectnav_hm3d": [...]} 
+        elif dataset_tag in data and isinstance(data.get(dataset_tag), list):
+            keys = [str(x) for x in data.get(dataset_tag, [])]
+
+    return set(keys)
+
+
 # ---------------------------------------------------------------------------
 # Habitat environment factory
 # ---------------------------------------------------------------------------
-
-def _shard_episodes(episodes: list, split_num: int, split_id: int) -> list:
-    if split_num <= 1:
-        return episodes
-    if split_id < 0 or split_id >= split_num:
-        raise ValueError(f"split_id {split_id} out of range for split_num {split_num}")
-    total = len(episodes)
-    if total == 0:
-        return episodes
-    # Deterministic sharding: sort by episode_id to match eval-style splitting.
-    sorted_eps = sorted(episodes, key=lambda e: str(getattr(e, "episode_id", "")))
-    shard_size = int(math.ceil(total / float(split_num)))
-    start = shard_size * split_id
-    end = min(start + shard_size, total)
-    return sorted_eps[start:end]
 
 def build_habitat_env(
     habitat_cfg_path: str,
@@ -123,11 +150,15 @@ def build_habitat_env(
     split_num: int = 1,
     split_id: int = 0,
     fixed_eval_episodes: int = 0,
+    dataset_tag: str = "",
+    used_episode_keys: Optional[List[str]] = None,
+    skip_used_episodes: bool = False,
 ):
     """Construct a Habitat Env from the given config yaml."""
     from habitat import Env
     from habitat.config.default import get_config
     from habitat.config import read_write
+    from habitat.datasets import make_dataset
 
     cfg = get_config(habitat_cfg_path)
     with read_write(cfg):
@@ -138,35 +169,115 @@ def build_habitat_env(
         # is never triggered, regardless of what any default yaml sets it to.
         cfg.habitat.simulator.habitat_sim_v0.gpu_gpu = False
 
-    if split_num > 1 or fixed_eval_episodes > 0:
-        from habitat.datasets import make_dataset
+    scene_sharded = False
+    if split_num > 1:
+        if split_id < 0 or split_id >= split_num:
+            raise ValueError(f"split_id {split_id} out of range for split_num {split_num}")
+
+        dataset_cfg = cfg.habitat.dataset
+        scene_dataset = make_dataset(id_dataset=dataset_cfg.type)
+        scenes = list(getattr(dataset_cfg, "content_scenes", []) or [])
+        if "*" in scenes:
+            scenes = scene_dataset.get_scenes_to_load(dataset_cfg)
+        scenes = sorted(str(scene) for scene in scenes)
+        if not scenes:
+            raise RuntimeError("No dataset scenes available for env sharding.")
+
+        rng = np.random.default_rng(seed)
+        scene_order = list(scenes)
+        rng.shuffle(scene_order)
+        scene_splits: List[List[str]] = [[] for _ in range(split_num)]
+        for idx, scene in enumerate(scene_order):
+            scene_splits[idx % split_num].append(scene)
+
+        selected_scenes = sorted(scene_splits[split_id])
+        if not selected_scenes:
+            raise RuntimeError(
+                f"Env shard {split_id + 1}/{split_num} received no scenes."
+            )
+        with read_write(cfg):
+            cfg.habitat.dataset.content_scenes = selected_scenes
+        scene_sharded = True
+        logger.info(
+            "Env scene shard %d/%d: %d/%d scenes -> %s",
+            split_id + 1,
+            split_num,
+            len(selected_scenes),
+            len(scenes),
+            selected_scenes[:5] + (["..."] if len(selected_scenes) > 5 else []),
+        )
+
+    if split_num > 1 or fixed_eval_episodes > 0 or skip_used_episodes:
         dataset_cfg = cfg.habitat.dataset
         dataset = make_dataset(id_dataset=dataset_cfg.type, config=dataset_cfg)
-        episodes = list(getattr(dataset, "episodes", []))
-        selected = episodes
+        dataset.episodes = sorted(
+            dataset.episodes,
+            key=lambda e: str(getattr(e, "episode_id", "")),
+        )
 
-        if split_num > 1:
-            selected = _shard_episodes(selected, split_num, split_id)
+        if skip_used_episodes and used_episode_keys:
+            used_key_set = set(str(k) for k in used_episode_keys)
+            before = len(dataset.episodes)
+            dataset.episodes = [
+                ep for ep in dataset.episodes
+                if _episode_key(ep) not in used_key_set
+            ]
+            skipped = before - len(dataset.episodes)
+            logger.info(
+                "Filtered used episodes for dataset %s: kept=%d skipped=%d total=%d",
+                dataset_tag or "unknown_dataset",
+                len(dataset.episodes),
+                skipped,
+                before,
+            )
+            if not dataset.episodes:
+                raise RuntimeError(
+                    f"No episodes left after used-episode filtering for dataset {dataset_tag}."
+                )
+
+        total_episodes = len(getattr(dataset, "episodes", []))
+
+        if split_num > 1 and not scene_sharded:
+            # Habitat's get_splits relies on numpy global RNG.
+            # Seed explicitly so shard selection is reproducible across runs.
+            np.random.seed(seed)
+            split_datasets = dataset.get_splits(
+                num_splits=split_num,
+                allow_uneven_splits=True,
+                collate_scene_ids=False,
+                sort_by_episode_id=True,
+            )
+            dataset = split_datasets[split_id]
             logger.info(
                 "Env shard %d/%d: %d/%d episodes",
                 split_id + 1,
                 split_num,
-                len(selected),
-                len(episodes),
+                len(dataset.episodes),
+                total_episodes,
+            )
+        elif split_num > 1:
+            logger.info(
+                "Env shard %d/%d loaded %d episodes from its scene subset",
+                split_id + 1,
+                split_num,
+                len(dataset.episodes),
             )
 
         if fixed_eval_episodes > 0:
-            selected = sorted(selected, key=lambda e: str(getattr(e, "episode_id", "")))
-            if not selected:
+            if split_num <= 1:
+                dataset.episodes = sorted(
+                    dataset.episodes,
+                    key=lambda e: str(getattr(e, "episode_id", "")),
+                )
+            if not dataset.episodes:
                 raise RuntimeError("No episodes available for fixed eval environment.")
-            selected = selected[:fixed_eval_episodes]
+            dataset.episodes = list(dataset.episodes[:fixed_eval_episodes])
             logger.info(
                 "Fixed eval episodes: %d -> %s",
-                len(selected),
-                [getattr(ep, "episode_id", "unknown") for ep in selected],
+                len(dataset.episodes),
+                [getattr(ep, "episode_id", "unknown") for ep in dataset.episodes],
             )
 
-        dataset.episodes = selected
         return Env(config=cfg, dataset=dataset)
 
     return Env(config=cfg)
@@ -200,6 +311,9 @@ class _NavEnvMaker:
         split_num: int,
         split_id: int,
         fixed_eval_episodes: int,
+        dataset_tag: str,
+        used_episode_keys: Optional[List[str]],
+        skip_used_episodes: bool,
     ):
         self.habitat_cfg_path = habitat_cfg_path
         self.sensor_meta      = sensor_meta
@@ -211,6 +325,9 @@ class _NavEnvMaker:
         self.split_num        = split_num
         self.split_id         = split_id
         self.fixed_eval_episodes = int(fixed_eval_episodes)
+        self.dataset_tag = str(dataset_tag)
+        self.used_episode_keys = list(used_episode_keys or [])
+        self.skip_used_episodes = bool(skip_used_episodes)
 
     def __call__(self):
         from envs.nav_rl_env import NavRLEnv
@@ -223,6 +340,9 @@ class _NavEnvMaker:
             split_num=self.split_num,
             split_id=self.split_id,
             fixed_eval_episodes=self.fixed_eval_episodes,
+            dataset_tag=self.dataset_tag,
+            used_episode_keys=self.used_episode_keys,
+            skip_used_episodes=self.skip_used_episodes,
         )
         text_prompt = self.map_cfg.get(
             "text_prompt", "Seems like there is a target_object ahead."
@@ -249,6 +369,9 @@ def build_env_factory(
     num_envs: int = 1,
     shard_episodes: bool = False,
     fixed_eval_episodes: int = 0,
+    dataset_tag: str = "",
+    used_episode_keys: Optional[List[str]] = None,
+    skip_used_episodes: bool = False,
 ):
     from envs.subprocess_env import SubprocessNavEnv
 
@@ -276,6 +399,9 @@ def build_env_factory(
             split_num=split_num,
             split_id=split_id,
             fixed_eval_episodes=fixed_eval_episodes,
+            dataset_tag=dataset_tag,
+            used_episode_keys=used_episode_keys,
+            skip_used_episodes=skip_used_episodes,
         )
         return SubprocessNavEnv(maker, gpu_device_id=egl_gpu)
 
@@ -342,6 +468,17 @@ def main() -> None:
     )
 
     # ---- Environment factory ---
+    dataset_tag = _dataset_tag_from_habitat_config(args.habitat_config)
+    used_episodes_json_path = os.path.join(args.save_dir, "used_episodes.json")
+    used_episode_keys = _load_used_episode_keys(used_episodes_json_path, dataset_tag)
+    if used_episode_keys:
+        logger.info(
+            "Loaded %d used episode keys for dataset %s from %s",
+            len(used_episode_keys),
+            dataset_tag,
+            used_episodes_json_path,
+        )
+
     env_factory = build_env_factory(
         habitat_cfg_path=args.habitat_config,
         sensor_meta=sensor_meta,
@@ -352,6 +489,9 @@ def main() -> None:
         seed=args.seed,
         num_envs=env_cfg.get("num_envs", 1),
         shard_episodes=env_cfg.get("shard_episodes", False),
+        dataset_tag=dataset_tag,
+        used_episode_keys=sorted(used_episode_keys),
+        skip_used_episodes=True,
     )
 
     # ---- PPO Trainer ---
@@ -368,6 +508,9 @@ def main() -> None:
         num_envs=1,
         shard_episodes=False,
         fixed_eval_episodes=ppo_cfg.get("eval_episodes_per_update", 1),
+        dataset_tag=dataset_tag,
+        used_episode_keys=sorted(used_episode_keys),
+        skip_used_episodes=False,
     )
 
     trainer = PPONavTrainer(
@@ -401,6 +544,16 @@ def main() -> None:
         video_frame_width=cfg.get("video", {}).get("frame_width", 960),
         video_frame_height=cfg.get("video", {}).get("frame_height", 480),
         eval_episodes_per_update=ppo_cfg.get("eval_episodes_per_update", 1),
+        use_deepspeed=ppo_cfg.get("use_deepspeed", True),
+        deepspeed_config=ppo_cfg.get(
+            "deepspeed_config",
+            str(_UNINAVID_DIR / "scripts" / "zero2.json"),
+        ),
+        hf_export_on_train_end=cfg.get("hf_export", {}).get("hf_export_on_train_end", False),
+        hf_export_dir=cfg.get("hf_export", {}).get("hf_export_dir", None),
+        dataset_tag=dataset_tag,
+        used_episodes_json_path=used_episodes_json_path,
+        initial_used_episode_keys=sorted(used_episode_keys),
     )
 
     logger.info("Starting PPO training …")

@@ -17,11 +17,13 @@ from maps.esdf_map_2d import ESDFMap2D  # type: ignore
 class RewardCalculator:
     """Stateful per-episode reward calculator.
 
-    Exploration reward follows an ApexNav-style frontier-selection rule:
-    semantic guidance is used only when frontier semantic values are clearly
-    separable; otherwise the agent is rewarded for moving toward the closest
-    frontier. Once the target is detected, reward switches to a sticky target
-    navigation phase and uses dense progress toward the target view points.
+    Exploration reward blends semantic frontier values with geometry-based
+    frontier distances. When the semantic signal is sharp and separable, the
+    selector leans toward semantic value; otherwise it falls back toward
+    geometry. Frontier selection uses an ApexNav-style sticky rule to keep the
+    previous frontier when it remains competitive. Once the target is detected,
+    reward switches to a sticky target navigation phase and uses dense
+    progress toward the target view points.
     """
 
     def __init__(
@@ -34,6 +36,7 @@ class RewardCalculator:
         frontier_sigma_threshold: float = 0.015,
         frontier_max_to_mean_threshold: float = 1.10,
         frontier_max_to_mean_percentage: float = 0.90,
+        frontier_softmax_temperature: float = 0.25,
 
         # ---- target shaping -----------------------------------------
         target_w: float = 1.0,
@@ -68,6 +71,8 @@ class RewardCalculator:
         self.frontier_sigma_threshold = frontier_sigma_threshold
         self.frontier_max_to_mean_threshold = frontier_max_to_mean_threshold
         self.frontier_max_to_mean_percentage = frontier_max_to_mean_percentage
+        self.frontier_softmax_temperature = frontier_softmax_temperature
+        self._frontier_stick_score_margin = 0.01
 
         self.target_w = target_w
         self.target_scale = target_scale
@@ -93,6 +98,8 @@ class RewardCalculator:
 
         self._prev_agent_xy: Optional[np.ndarray] = None
         self._prev_distance_to_goal: Optional[float] = None
+        self._prev_frontier_xy: Optional[np.ndarray] = None
+        self._prev_frontier_score: Optional[float] = None
         self._target_phase_active: bool = False
 
     # ------------------------------------------------------------------
@@ -103,6 +110,8 @@ class RewardCalculator:
         """Call at the start of every new episode."""
         self._prev_agent_xy = None
         self._prev_distance_to_goal = None
+        self._prev_frontier_xy = None
+        self._prev_frontier_score = None
         self._target_phase_active = False
         self._esdf.reset()
 
@@ -121,8 +130,19 @@ class RewardCalculator:
         agent_xy: np.ndarray,
         done: bool,
         info: Dict[str, Any],
-    ) -> Tuple[float, Dict[str, Any]]:
-        """Compute the reward for one step."""
+    ) -> Tuple[float, Dict[str, float], Dict[str, Any]]:
+        """Compute one-step task reward, costs, and diagnostics.
+
+        Returns
+        -------
+        task_reward : float
+            Positive-reward channel consumed by the actor objective.
+        costs : dict
+            Non-negative cost channels for constrained RL.
+        breakdown : dict
+            Debug/diagnostic fields, including legacy reward-style keys to
+            keep existing logging and visualization code working.
+        """
         agent_xy_arr = np.asarray(agent_xy, dtype=np.float64).reshape(2)
         self._esdf.update_from_obstacle_map(obstacle_map)
 
@@ -130,48 +150,71 @@ class RewardCalculator:
             value_map=value_map,
             obstacle_map=obstacle_map,
             agent_xy=agent_xy_arr,
+            info=info,
         )
         value_max = self._get_global_value_max(value_map)
 
-        distance_to_goal = self._safe_float(info.get("distance_to_goal", None))
+        distance_to_goal = self._safe_float(
+            info.get("goal_geodesic_distance", info.get("distance_to_goal", None))
+        )
         target_detected = bool(info.get("target_detected", False))
         if target_detected:
             self._target_phase_active = True
 
         r_frontier = 0.0
-        if not self._target_phase_active:
-            r_frontier = self.frontier_w * self._frontier_reward(best_frontier, agent_xy_arr)
+        frontier_distance = None
+        prev_frontier_distance = None
+        if best_frontier is not None:
+            frontier_distance = self._safe_float(
+                frontier_meta.get("best_frontier_progress_dist", frontier_meta.get("best_frontier_dist", None))
+            )
+            prev_frontier_distance = self._safe_float(frontier_meta.get("best_frontier_prev_progress_dist", None))
+        if not self._target_phase_active and self.frontier_w > 0.0:
+            r_frontier = self.frontier_w * self._frontier_reward(prev_frontier_distance, frontier_distance)
 
         r_target = 0.0
         if self._target_phase_active:
             r_target = self.target_w * self._target_reward(distance_to_goal)
 
-        r_esdf = self._esdf_reward(agent_xy_arr)
+        cost_step = 1.0
+        cost_esdf = self._esdf_cost(agent_xy_arr)
 
         r_success = 0.0
         if done:
             success = bool(info.get("success", False))
             r_success = self.success_reward if success else self.failure_penalty
 
-        r_step = self.step_penalty
-        total = r_frontier + r_target + r_esdf + r_success + r_step
+        task_reward = r_frontier + r_target + r_success
+        costs: Dict[str, float] = {
+            "cost_step": float(cost_step),
+            "cost_esdf": float(cost_esdf),
+        }
 
         if distance_to_goal is not None:
             self._prev_distance_to_goal = distance_to_goal
+        self._prev_frontier_xy = None if best_frontier is None else np.asarray(best_frontier, dtype=np.float32).copy()
+        self._prev_frontier_score = (
+            self._safe_float(frontier_meta.get("best_frontier_blended_score", None))
+            if best_frontier is not None else None
+        )
         self._prev_agent_xy = agent_xy_arr.copy()
 
         breakdown: Dict[str, Any] = {
             "r_frontier": r_frontier,
             "r_target": r_target,
-            "r_esdf": r_esdf,
+            "r_esdf": 0.0,
             "r_success": r_success,
-            "r_step": r_step,
-            "r_total": total,
+            "r_step": 0.0,
+            "r_total": task_reward,
+            "task_reward": task_reward,
+            "cost_step": float(cost_step),
+            "cost_esdf": float(cost_esdf),
+            "cost_total": float(cost_step + cost_esdf),
             "value_max": value_max,
             "target_phase_active": self._target_phase_active,
             **frontier_meta,
         }
-        return total, breakdown
+        return task_reward, costs, breakdown
 
     # ------------------------------------------------------------------
     # Frontier selection
@@ -183,15 +226,9 @@ class RewardCalculator:
         value_map,
         obstacle_map,
         agent_xy: np.ndarray,
+        info: Dict[str, Any],
     ) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        """Select the current best frontier using ApexNav-style switching.
-
-        When frontier semantic scores have both sufficiently large variance and
-        max-to-mean ratio, we enter semantic-guided mode and keep only the high
-        semantic subset. In this RL reward setting we approximate ApexNav's TSP
-        first hop by choosing the nearest frontier inside that high-value subset.
-        Otherwise we fall back to the closest frontier over all candidates.
-        """
+        """Select the current best frontier with soft semantic/geometry blending."""
         meta: Dict[str, Any] = {
             "frontier_mode": "none",
             "frontier_count": 0,
@@ -199,8 +236,17 @@ class RewardCalculator:
             "frontier_mean_value": 0.0,
             "frontier_std_value": 0.0,
             "frontier_max_to_mean": 1.0,
+            "semantic_confidence": 0.0,
+            "semantic_alpha_std": 0.0,
+            "semantic_alpha_ratio": 0.0,
+            "geometry_distance_type": "none",
             "best_frontier_value": 0.0,
             "best_frontier_dist": 0.0,
+            "best_frontier_progress_dist": 0.0,
+            "best_frontier_semantic_score": 0.0,
+            "best_frontier_geometry_score": 0.0,
+            "best_frontier_blended_score": 0.0,
+            "frontier_sticky_kept": False,
         }
 
         raw_frontiers = getattr(obstacle_map, "frontiers", None)
@@ -227,38 +273,60 @@ class RewardCalculator:
         meta["frontier_std_value"] = std_value
         meta["frontier_max_to_mean"] = max_to_mean
 
-        semantic_mode = (
-            mean_value > 1e-6
-            and std_value > self.frontier_sigma_threshold
-            and max_to_mean > self.frontier_max_to_mean_threshold
+        alpha_std = self._smooth_confidence(std_value, self.frontier_sigma_threshold)
+        alpha_ratio = self._smooth_confidence(max_to_mean, self.frontier_max_to_mean_threshold)
+        alpha = alpha_std * alpha_ratio if mean_value > 1e-6 else 0.0
+        alpha = float(np.clip(alpha, 0.0, 1.0))
+
+        meta["semantic_alpha_std"] = alpha_std
+        meta["semantic_alpha_ratio"] = alpha_ratio
+        meta["semantic_confidence"] = alpha
+
+        ratio_threshold = max(
+            self.frontier_max_to_mean_threshold,
+            self.frontier_max_to_mean_percentage * max_to_mean,
         )
+        score_ratios = sorted_scores / max(mean_value, 1e-6)
+        high_mask = score_ratios >= ratio_threshold
+        meta["semantic_frontier_count"] = int(np.count_nonzero(high_mask))
 
-        candidates = sorted_frontiers
-        candidate_scores = sorted_scores
-        mode = "geometry_prior"
+        if alpha >= 0.67:
+            meta["frontier_mode"] = "semantic_guided"
+        elif alpha <= 0.33:
+            meta["frontier_mode"] = "geometry_prior"
+        else:
+            meta["frontier_mode"] = "blended"
 
-        if semantic_mode:
-            ratio_threshold = max(
-                self.frontier_max_to_mean_threshold,
-                self.frontier_max_to_mean_percentage * max_to_mean,
-            )
-            score_ratios = sorted_scores / max(mean_value, 1e-6)
-            high_mask = score_ratios >= ratio_threshold
-            if np.any(high_mask):
-                candidates = sorted_frontiers[high_mask]
-                candidate_scores = sorted_scores[high_mask]
-                mode = "semantic_guided"
+        progress_dists, prev_progress_dists, distance_type = self._resolve_frontier_distances(
+            raw_frontiers=frontiers,
+            sorted_frontiers=sorted_frontiers,
+            info=info,
+            agent_xy=agent_xy,
+        )
+        meta["geometry_distance_type"] = distance_type
 
-        meta["semantic_frontier_count"] = int(len(candidates)) if mode == "semantic_guided" else 0
-        meta["frontier_mode"] = mode
+        semantic_scores = self._normalize_semantic_scores(sorted_scores)
+        geometry_scores = self._normalize_geometry_scores(progress_dists)
+        blended_scores = alpha * semantic_scores + (1.0 - alpha) * geometry_scores
 
-        dists = np.linalg.norm(candidates - agent_xy.reshape(1, 2), axis=1)
-        order = np.lexsort((-candidate_scores, dists))
-        best_idx = int(order[0])
+        best_idx = self._select_frontier_index(
+            frontiers=sorted_frontiers,
+            blended_scores=blended_scores,
+            progress_dists=progress_dists,
+        )
+        sticky_match_idx = self._find_closest_frontier_index(sorted_frontiers, self._prev_frontier_xy)
+        if sticky_match_idx != -1 and sticky_match_idx == best_idx and self._prev_frontier_xy is not None:
+            greedy_idx = int(np.lexsort((progress_dists, -blended_scores))[0])
+            meta["frontier_sticky_kept"] = bool(greedy_idx != best_idx)
 
-        best_frontier = candidates[best_idx].astype(np.float32)
-        meta["best_frontier_value"] = float(candidate_scores[best_idx])
-        meta["best_frontier_dist"] = float(dists[best_idx])
+        best_frontier = sorted_frontiers[best_idx].astype(np.float32)
+        meta["best_frontier_value"] = float(sorted_scores[best_idx])
+        meta["best_frontier_dist"] = float(np.linalg.norm(best_frontier - agent_xy.reshape(2)))
+        meta["best_frontier_progress_dist"] = float(progress_dists[best_idx])
+        meta["best_frontier_prev_progress_dist"] = float(prev_progress_dists[best_idx])
+        meta["best_frontier_semantic_score"] = float(semantic_scores[best_idx])
+        meta["best_frontier_geometry_score"] = float(geometry_scores[best_idx])
+        meta["best_frontier_blended_score"] = float(blended_scores[best_idx])
         return best_frontier, meta
 
     # ------------------------------------------------------------------
@@ -267,15 +335,13 @@ class RewardCalculator:
 
     def _frontier_reward(
         self,
-        best_frontier: Optional[np.ndarray],
-        agent_xy: np.ndarray,
+        prev_frontier_distance: Optional[float],
+        frontier_distance: Optional[float],
     ) -> float:
-        if best_frontier is None or self._prev_agent_xy is None:
+        if prev_frontier_distance is None or frontier_distance is None:
             return 0.0
 
-        prev_dist = float(np.linalg.norm(self._prev_agent_xy - best_frontier))
-        curr_dist = float(np.linalg.norm(agent_xy - best_frontier))
-        progress = prev_dist - curr_dist
+        progress = float(prev_frontier_distance - frontier_distance)
         reward = self.frontier_scale * progress
         return float(np.clip(reward, -self.frontier_clip, self.frontier_clip))
 
@@ -303,6 +369,17 @@ class RewardCalculator:
             return self.esdf_weight * self.esdf_clearance_bonus
 
         return 0.0
+
+    def _esdf_cost(self, agent_xy: np.ndarray) -> float:
+        """Continuous non-negative ESDF safety cost severity for PPO-L."""
+        if self.esdf_weight < 1e-9:
+            return 0.0
+
+        xy = np.atleast_2d(agent_xy).astype(np.float64)
+        dist = float(self._esdf.get_distance(xy)[0])
+        if dist >= self.esdf_safety_margin:
+            return 0.0
+        return float(1.0 - dist / max(self.esdf_safety_margin, 1e-6))
 
     # ------------------------------------------------------------------
     # Value-map helpers
@@ -401,6 +478,141 @@ class RewardCalculator:
             return 0.0
         return float(np.clip(vals.max(), 0.0, 1.0))
 
+    def _resolve_frontier_distances(
+        self,
+        *,
+        raw_frontiers: np.ndarray,
+        sorted_frontiers: np.ndarray,
+        info: Dict[str, Any],
+        agent_xy: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, str]:
+        raw_progress_dists = self._safe_frontier_distance_array(
+            info.get("frontier_geodesic_distances", None),
+            expected_len=len(raw_frontiers),
+        )
+        raw_prev_progress_dists = self._safe_frontier_distance_array(
+            info.get("frontier_prev_geodesic_distances", None),
+            expected_len=len(raw_frontiers),
+        )
+        if raw_progress_dists is not None:
+            aligned = self._align_frontier_arrays(raw_frontiers, sorted_frontiers, raw_progress_dists)
+            if raw_prev_progress_dists is not None:
+                prev_aligned = self._align_frontier_arrays(raw_frontiers, sorted_frontiers, raw_prev_progress_dists)
+            else:
+                prev_agent_xy = (
+                    np.asarray(self._prev_agent_xy, dtype=np.float32).reshape(1, 2)
+                    if self._prev_agent_xy is not None else agent_xy.reshape(1, 2).astype(np.float32)
+                )
+                prev_aligned = np.linalg.norm(sorted_frontiers - prev_agent_xy, axis=1).astype(np.float32)
+            return aligned, prev_aligned, str(info.get("frontier_distance_type", "geodesic"))
+
+        euclidean = np.linalg.norm(sorted_frontiers - agent_xy.reshape(1, 2), axis=1).astype(np.float32)
+        prev_agent_xy = (
+            np.asarray(self._prev_agent_xy, dtype=np.float32).reshape(1, 2)
+            if self._prev_agent_xy is not None else agent_xy.reshape(1, 2).astype(np.float32)
+        )
+        prev_euclidean = np.linalg.norm(sorted_frontiers - prev_agent_xy, axis=1).astype(np.float32)
+        return euclidean, prev_euclidean, "euclidean"
+
+    @staticmethod
+    def _safe_frontier_distance_array(values: Any, expected_len: int) -> Optional[np.ndarray]:
+        if values is None:
+            return None
+        try:
+            arr = np.asarray(values, dtype=np.float32).reshape(-1)
+        except Exception:
+            return None
+        if arr.size != expected_len:
+            return None
+        return arr
+
+    def _align_frontier_arrays(
+        self,
+        raw_frontiers: np.ndarray,
+        sorted_frontiers: np.ndarray,
+        raw_values: np.ndarray,
+    ) -> np.ndarray:
+        aligned = np.zeros((len(sorted_frontiers),), dtype=np.float32)
+        used = np.zeros((len(raw_frontiers),), dtype=bool)
+
+        for idx, frontier in enumerate(sorted_frontiers):
+            diffs = np.linalg.norm(raw_frontiers - frontier.reshape(1, 2), axis=1)
+            diffs[used] = np.inf
+            best_raw_idx = int(np.argmin(diffs))
+            aligned[idx] = raw_values[best_raw_idx]
+            used[best_raw_idx] = True
+
+        return aligned
+
+    def _find_closest_frontier_index(
+        self,
+        frontiers: np.ndarray,
+        target_frontier: Optional[np.ndarray],
+    ) -> int:
+        if target_frontier is None or len(frontiers) == 0:
+            return -1
+
+        dists = np.linalg.norm(frontiers - np.asarray(target_frontier, dtype=np.float32).reshape(1, 2), axis=1)
+        return int(np.argmin(dists))
+
+    def _select_frontier_index(
+        self,
+        *,
+        frontiers: np.ndarray,
+        blended_scores: np.ndarray,
+        progress_dists: np.ndarray,
+    ) -> int:
+        greedy_idx = int(np.lexsort((progress_dists, -blended_scores))[0])
+        last_match_idx = self._find_closest_frontier_index(frontiers, self._prev_frontier_xy)
+        if last_match_idx == -1 or self._prev_frontier_score is None:
+            return greedy_idx
+
+        matched_score = float(blended_scores[last_match_idx])
+        if matched_score + self._frontier_stick_score_margin > float(self._prev_frontier_score):
+            return last_match_idx
+        return greedy_idx
+
+    @staticmethod
+    def _normalize_semantic_scores(scores: np.ndarray) -> np.ndarray:
+        if scores.size == 0:
+            return np.zeros((0,), dtype=np.float32)
+
+        min_value = float(np.min(scores))
+        max_value = float(np.max(scores))
+        if max_value - min_value <= 1e-6:
+            if max_value <= 1e-6:
+                return np.zeros_like(scores, dtype=np.float32)
+            return np.ones_like(scores, dtype=np.float32)
+        return ((scores - min_value) / (max_value - min_value)).astype(np.float32)
+
+    @staticmethod
+    def _normalize_geometry_scores(distances: np.ndarray) -> np.ndarray:
+        if distances.size == 0:
+            return np.zeros((0,), dtype=np.float32)
+
+        finite_mask = np.isfinite(distances)
+        if not np.any(finite_mask):
+            return np.zeros_like(distances, dtype=np.float32)
+
+        finite = distances[finite_mask]
+        min_value = float(np.min(finite))
+        max_value = float(np.max(finite))
+        scores = np.zeros_like(distances, dtype=np.float32)
+        if max_value - min_value <= 1e-6:
+            scores[finite_mask] = 1.0
+            return scores
+
+        scores[finite_mask] = 1.0 - ((finite - min_value) / (max_value - min_value))
+        return scores
+
+    def _smooth_confidence(self, value: float, threshold: float) -> float:
+        if threshold <= 0.0:
+            return 1.0 if value > 0.0 else 0.0
+
+        temperature = max(abs(threshold) * self.frontier_softmax_temperature, 1e-6)
+        scaled = (float(value) - float(threshold)) / temperature
+        return float(1.0 / (1.0 + np.exp(-scaled)))
+
     # ------------------------------------------------------------------
     # Misc helpers
     # ------------------------------------------------------------------
@@ -429,6 +641,8 @@ class RewardCalculator:
             "discovery_conf_thresh",
             "discovery_topk_ratio",
             "discovery_min_new_cells",
+            "frontier_stick_radius_m",
+            "frontier_hysteresis_bonus",
         }
         unexpected = sorted(k for k in legacy_kwargs.keys() if k not in known_legacy)
         if unexpected:

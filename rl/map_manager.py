@@ -108,7 +108,7 @@ class MapManager:
         self._image_width: int  = int(sensor_meta.get("width", 640))
         self._min_depth: float  = float(sensor_meta.get("min_depth", 0.5))
         self._max_depth: float  = float(sensor_meta.get("max_depth", 5.0))
-        self._camera_height: float = float(sensor_meta.get("camera_height", 1.5))
+        self._camera_height: float = float(sensor_meta.get("camera_height", 0.88))
         self._normalize_depth: bool = bool(sensor_meta.get("normalize_depth", True))
 
         hfov_deg: float = float(sensor_meta.get("hfov", 79.0))

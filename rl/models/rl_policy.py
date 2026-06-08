@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -252,6 +252,7 @@ class UniNaVIDRLPolicy(nn.Module):
 
         # ---------- Value head --------------------------------------------
         hidden_size = self.model.config.hidden_size
+        self.hidden_size = int(hidden_size)
         self.value_head = ValueHead(hidden_size, value_head_dropout).to(
             device=device, dtype=torch.float32  # keep critic in fp32 for stability
         )
@@ -277,6 +278,7 @@ class UniNaVIDRLPolicy(nn.Module):
             tok_id = int(tok_ids[0])
             self._action_token_ids.append(tok_id)
             self._action_token_id_to_word[tok_id] = word
+        self._allowed_action_token_ids: List[int] = [int(tok_id) for tok_id in self._action_token_ids]
 
         # Per-env state: RGB list for the next rollout generate() call and
         # pending chunk metadata, keyed by env_id. Supports num_envs > 1 for
@@ -427,13 +429,54 @@ class UniNaVIDRLPolicy(nn.Module):
         self,
         logits_row: torch.Tensor,
         target_token_id: int,
+        allowed_token_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute log-prob and entropy on the original full-vocab logits."""
+        """Compute token log-prob and entropy.
+
+        If allowed_token_ids is provided, compute the distribution only over
+        that constrained support, matching rollout-time LogitsProcessor behavior.
+        """
+        target_token_id = int(target_token_id)
+
+        if allowed_token_ids is not None:
+            allowed_ids = torch.tensor(
+                [int(tok_id) for tok_id in allowed_token_ids],
+                dtype=torch.long,
+                device=logits_row.device,
+            )
+
+            match = (allowed_ids == target_token_id).nonzero(as_tuple=False).view(-1)
+            if match.numel() == 0:
+                raise RuntimeError(
+                    "[policy._raw_token_logprob_entropy] target token is not in allowed support: "
+                    f"target={target_token_id}, allowed={allowed_ids.tolist()}"
+                )
+
+            small_logits = logits_row.index_select(0, allowed_ids)
+            log_probs = F.log_softmax(small_logits, dim=-1)
+            probs = log_probs.exp()
+
+            chosen_lp = log_probs[int(match[0].item())]
+            entropy = -(probs * log_probs).sum()
+            return chosen_lp, entropy
+
         log_probs = F.log_softmax(logits_row, dim=-1)
-        chosen_lp = log_probs[int(target_token_id)]
+        chosen_lp = log_probs[target_token_id]
         probs = log_probs.exp()
         entropy = -(probs * log_probs).sum()
         return chosen_lp, entropy
+
+    def _allowed_token_ids_for_chunk_word(
+        self,
+        word: str,
+        *,
+        eos_token_id: Optional[int],
+    ) -> List[int]:
+        if word == EOS_CHUNK_TOKEN:
+            if eos_token_id is None:
+                raise RuntimeError("[policy] Missing eos_token_id for constrained EOS log-prob.")
+            return [int(eos_token_id)]
+        return list(self._allowed_action_token_ids)
 
     def _parse_action_words_from_token_ids(
         self,
@@ -474,6 +517,7 @@ class UniNaVIDRLPolicy(nn.Module):
         model=None,
         device: Optional[str] = None,
         env_id: int = 0,
+        logprob_source: Optional[str] = None,
     ) -> None:
         """Populate pending chunk metadata from rollout-time raw logits."""
         action_words, word_spans, parsed_upto = self._parse_action_words_from_token_ids(
@@ -486,15 +530,16 @@ class UniNaVIDRLPolicy(nn.Module):
             )
 
         token_logprobs: List[torch.Tensor] = []
-        for tok_pos, tok_id in enumerate(generated_ids):
+        rollout_model = model if model is not None else self.model
+        eos_token_id = self._get_eos_token_id(rollout_model)
+        for tok_pos, tok_id in enumerate(generated_ids[:CHUNK_SIZE]):
             lp_t, _ = self._raw_token_logprob_entropy(
-                logits_row=raw_logits_rows[tok_pos],
+                logits_row=raw_logits_rows[tok_pos].float() / self.sampling_temperature,
                 target_token_id=tok_id,
+                allowed_token_ids=self._allowed_action_token_ids,
             )
             token_logprobs.append(lp_t)
 
-        rollout_model = model if model is not None else self.model
-        eos_token_id = self._get_eos_token_id(rollout_model)
         trailing_ids = generated_ids[parsed_upto:]
         chunk_words = list(action_words)
         if trailing_ids:
@@ -506,18 +551,18 @@ class UniNaVIDRLPolicy(nn.Module):
                 )
             chunk_words.append(EOS_CHUNK_TOKEN)
 
+        source = str(logprob_source or getattr(self, "_current_rollout_logprob_source", "unknown"))
         self._pending_chunk[env_id].clear()
         for chunk_idx, (word, (span_start, span_end)) in enumerate(
             zip(action_words, word_spans)
         ):
-            token_end = len(generated_ids) if chunk_idx == len(word_spans) - 1 else span_end
             self._pending_chunk[env_id].append(
                 (
                     ACTION_TOKENS[word],
-                    float(torch.stack(token_logprobs[span_start:token_end]).sum().item()),
+                    float(torch.stack(token_logprobs[span_start:span_end]).sum().item()),
                     list(chunk_words),
                     chunk_idx,
-                    str(getattr(self, "_current_rollout_logprob_source", "unknown")),
+                    source,
                 )
             )
 
@@ -546,11 +591,15 @@ class UniNaVIDRLPolicy(nn.Module):
         inner = model.get_model()
         _fc_backup = getattr(inner, "feat_cache", None)
         _lfc_backup = getattr(inner, "long_feat_cache", None)
+        _weight_backup = getattr(inner, "weight", 1)
+        _new_frames_backup = getattr(inner, "new_frames", 0)
         try:
             outputs = model(full_ids, images=imgs)
         finally:
             inner.feat_cache = _fc_backup
             inner.long_feat_cache = _lfc_backup
+            inner.weight = _weight_backup
+            inner.new_frames = _new_frames_backup
 
         logits = outputs.logits.float()
         full_len = int(logits.shape[1])
@@ -602,8 +651,31 @@ class UniNaVIDRLPolicy(nn.Module):
         if device is None:
             device = self.device_str
 
+        input_ids, input_token_len, question_for_prompt = self._build_prompt_input_ids(
+            instruction,
+            model=model,
+            device=device,
+        )
+        imgs = self._process_images(rgb_list if rgb_list else [], device=device)
+        model.get_model().new_frames = len(rgb_list)
+        model.update_prompt([[question_for_prompt]])
+
+        return input_ids, input_token_len, imgs
+
+    def _build_prompt_input_ids(
+        self,
+        instruction: str,
+        *,
+        model=None,
+        device: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, int, str]:
+        if model is None:
+            model = self.model
+        if device is None:
+            device = self.device_str
+
         qs = PROMPT_TEMPLATE.format(instruction)
-        question = qs  # version without image token (for model.update_prompt)
+        question = qs
 
         if model.config.mm_use_im_start_end:
             qs = (DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN
@@ -620,12 +692,11 @@ class UniNaVIDRLPolicy(nn.Module):
             prompt, self.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
         ).to(device)
 
-        # Move special tokens to the target device (stored on CPU for multi-GPU).
-        tok_vs  = self._tok_video_start.to(device)
-        tok_ve  = self._tok_video_end.to(device)
-        tok_is  = self._tok_image_start.to(device)
-        tok_ie  = self._tok_image_end.to(device)
-        tok_ns  = self._tok_nav_special.to(device)
+        tok_vs = self._tok_video_start.to(device)
+        tok_ve = self._tok_video_end.to(device)
+        tok_is = self._tok_image_start.to(device)
+        tok_ie = self._tok_image_end.to(device)
+        tok_ns = self._tok_nav_special.to(device)
         tok_sep = self._tok_image_sep.to(device)
 
         indices = torch.where(token_prompt == IMAGE_TOKEN_INDEX)[0]
@@ -647,15 +718,54 @@ class UniNaVIDRLPolicy(nn.Module):
 
         input_ids = torch.cat(new_list, dim=0).unsqueeze(0)
         input_token_len = input_ids.shape[1]
-
-        imgs = self._process_images(rgb_list if rgb_list else [], device=device)
-        model.get_model().new_frames = len(rgb_list)
-        # Strip <image> token from prompt passed to update_prompt,
-        # matching agent_uninavid.py: question = prompt.replace(DEFAULT_IMAGE_TOKEN, '').replace('\n', '')
         question_for_prompt = question.replace(DEFAULT_IMAGE_TOKEN, "").replace("\n", "")
-        model.update_prompt([[question_for_prompt]])
+        return input_ids, input_token_len, question_for_prompt
 
-        return input_ids, input_token_len, imgs
+    def _prepare_observation_inputs(
+        self,
+        obs: Dict[str, Any],
+        *,
+        model=None,
+        device: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, int, List]:
+        if model is None:
+            model = self.model
+        if device is None:
+            device = self.device_str
+
+        instruction = obs.get("instruction", "Navigate to the target object.")
+        images = obs.get("images")
+        if images is not None:
+            input_ids, input_token_len, question_for_prompt = self._build_prompt_input_ids(
+                instruction,
+                model=model,
+                device=device,
+            )
+            if isinstance(images, list):
+                imgs = [img.to(device=device, dtype=self.dtype) for img in images]
+                num_frames = int(imgs[0].shape[0]) if imgs else 0
+            else:
+                imgs = [images.to(device=device, dtype=self.dtype)]
+                num_frames = int(images.shape[0])
+            model.get_model().new_frames = num_frames
+            model.update_prompt([[question_for_prompt]])
+            return input_ids, int(input_token_len), imgs
+
+        rgb_for_forward = obs.get("video_frames")
+        if rgb_for_forward is None:
+            rgb_for_forward = obs.get("_rgb_history")
+        if rgb_for_forward is None:
+            raise RuntimeError(
+                "[policy._prepare_observation_inputs] Missing images/video_frames/_rgb_history in obs."
+            )
+
+        input_ids, input_token_len, imgs = self._build_input_ids(
+            instruction,
+            rgb_for_forward,
+            model=model,
+            device=device,
+        )
+        return input_ids, int(input_token_len), imgs
 
     def _rebuild_behavior_rgb_histories(
         self,
@@ -805,6 +915,46 @@ class UniNaVIDRLPolicy(nn.Module):
     # Forward (policy + value)
     # ------------------------------------------------------------------
 
+    def encode_observations_with_grad(
+        self,
+        obs_batch: List[Dict],
+        verbose: bool = False,
+    ) -> torch.Tensor:
+        """Encode observations into state embeddings before any action tokens.
+
+        This is the shared state representation used by Offline RL heads
+        (V/Q) and by constrained PPO value heads.
+        """
+        _prev_run_type = getattr(self.model.config, "run_type", "train")
+        self.model.config.run_type = "train"
+        try:
+            embeddings: List[torch.Tensor] = []
+            for obs in obs_batch:
+                embeddings.append(self._encode_single_observation(obs, verbose=verbose))
+            return torch.stack(embeddings, dim=0)
+        finally:
+            self.model.config.run_type = _prev_run_type
+
+    def _encode_single_observation(
+        self,
+        obs: Dict,
+        verbose: bool = False,
+    ) -> torch.Tensor:
+        input_ids, _, imgs = self._prepare_observation_inputs(obs)
+        outputs = self.model(
+            input_ids,
+            images=imgs,
+            output_hidden_states=True,
+        )
+        last_hidden = outputs.hidden_states[-1]
+        prefix_hidden = last_hidden[0, input_ids.shape[1] - 1, :]
+        if verbose:
+            print(
+                "[policy._encode_single_observation] "
+                f"input_len={input_ids.shape[1]} hidden_shape={tuple(prefix_hidden.shape)}"
+            )
+        return prefix_hidden
+
     def forward_with_grad(
         self,
         obs_batch: List[Dict],
@@ -931,14 +1081,6 @@ class UniNaVIDRLPolicy(nn.Module):
         return_value: bool = True,
         verbose: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        instruction = obs.get("instruction", "Navigate to the target object.")
-        rgb_for_forward = obs.get("_rgb_history")
-        if rgb_for_forward is None:
-            raise RuntimeError(
-                "[policy._forward_chunk_single] Missing _rgb_history in obs; "
-                f"executed_action_count={executed_action_count}"
-            )
-
         action_words = [word for word in chunk_seq_words if word != EOS_CHUNK_TOKEN]
         if executed_action_count <= 0 or executed_action_count > len(action_words):
             raise RuntimeError(
@@ -947,14 +1089,8 @@ class UniNaVIDRLPolicy(nn.Module):
             )
 
         target_words = list(action_words[:executed_action_count])
-        if (
-            executed_action_count == len(action_words)
-            and len(chunk_seq_words) > len(action_words)
-            and chunk_seq_words[len(action_words)] == EOS_CHUNK_TOKEN
-        ):
-            target_words.append(EOS_CHUNK_TOKEN)
 
-        input_ids, _, imgs = self._build_input_ids(instruction, rgb_for_forward)
+        input_ids, _, imgs = self._prepare_observation_inputs(obs)
         eos_token_id = self._get_eos_token_id(self.model)
         context_tok_list = self._words_to_context_tokens(
             target_words,
@@ -963,6 +1099,10 @@ class UniNaVIDRLPolicy(nn.Module):
         )
         all_context = torch.cat(context_tok_list, dim=0)
         target_ids: List[int] = [int(tok_id) for tok in context_tok_list for tok_id in tok.tolist()]
+        allowed_token_ids_by_token: List[List[int]] = []
+        for word, tok in zip(target_words, context_tok_list):
+            allowed_ids = self._allowed_token_ids_for_chunk_word(word, eos_token_id=eos_token_id)
+            allowed_token_ids_by_token.extend([allowed_ids] * int(tok.shape[0]))
 
         chosen_lp_terms: List[torch.Tensor] = []
         entropy_terms: List[torch.Tensor] = []
@@ -981,11 +1121,11 @@ class UniNaVIDRLPolicy(nn.Module):
             images=imgs,
             output_hidden_states=return_value,
         )
-        logits = outputs.logits.float() / self.sampling_temperature
+        logits = outputs.logits / self.sampling_temperature
         if not torch.isfinite(logits).all():
             nan_cnt = int(torch.isnan(logits).sum().item())
             inf_cnt = int(torch.isinf(logits).sum().item())
-            hist_len = len(rgb_for_forward)
+            hist_len = int(imgs[0].shape[0]) if imgs else 0
             raise RuntimeError(
                 "[policy._forward_chunk_single] Non-finite logits detected "
                 f"(executed_action_count={executed_action_count}, "
@@ -1012,6 +1152,7 @@ class UniNaVIDRLPolicy(nn.Module):
             lp_t, ent_t = self._raw_token_logprob_entropy(
                 logits_row=action_logits[local_pos],
                 target_token_id=tok_id,
+                allowed_token_ids=allowed_token_ids_by_token[local_pos],
             )
             chosen_lp_terms.append(lp_t)
             entropy_terms.append(ent_t)
@@ -1026,7 +1167,7 @@ class UniNaVIDRLPolicy(nn.Module):
                     f"(executed_action_count={executed_action_count})"
                 )
 
-        chosen_lp = torch.stack(chosen_lp_terms).sum()
+        chosen_lp = torch.stack(chosen_lp_terms).sum() / float(executed_action_count)
         entropy = torch.stack(entropy_terms).mean()
         if not torch.isfinite(chosen_lp):
             raise RuntimeError(
@@ -1117,6 +1258,11 @@ class UniNaVIDRLPolicy(nn.Module):
         all_context = torch.cat(context_tok_list, dim=0)
         target_tok = context_tok_list[target_pos]
         target_ids: List[int] = [int(t) for t in target_tok.tolist()]
+        target_word = chunk_seq_words[target_pos] if chunk_seq_words and len(chunk_seq_words) > 0 else word
+        target_allowed_ids = self._allowed_token_ids_for_chunk_word(
+            target_word,
+            eos_token_id=eos_token_id,
+        )
         target_offset = sum(tok.shape[0] for tok in context_tok_list[:target_pos])
 
         chosen_lp_terms: List[torch.Tensor] = []
@@ -1136,7 +1282,7 @@ class UniNaVIDRLPolicy(nn.Module):
             images=imgs,
             output_hidden_states=return_value,
         )
-        logits = outputs.logits.float() / self.sampling_temperature
+        logits = outputs.logits / self.sampling_temperature
         if not torch.isfinite(logits).all():
             nan_cnt = int(torch.isnan(logits).sum().item())
             inf_cnt = int(torch.isinf(logits).sum().item())
@@ -1181,6 +1327,7 @@ class UniNaVIDRLPolicy(nn.Module):
             lp_t, ent_t = self._raw_token_logprob_entropy(
                 logits_row=action_logits[local_pos],
                 target_token_id=tok_id,
+                allowed_token_ids=target_allowed_ids,
             )
             chosen_lp_terms.append(lp_t)
             entropy_terms.append(ent_t)
@@ -1299,27 +1446,11 @@ class UniNaVIDRLPolicy(nn.Module):
         obs: Dict,
         env_id: int = 0,
     ) -> Tuple[int, float, List[str], int]:
-        """Sample one action from the policy using a 4-action chunk.
-
-        Parameters
-        ----------
-        obs : dict
-            Current environment observation.
-        env_id : int
-            Environment index (0-based).  Selects the rollout model assigned to
-            that slot (GPU 0 for env 0, GPU 1 for env 1, …).
-        Returns
-        -------
-        action_id, log_prob, chunk_seq_words, chunk_idx
-        """
-        # Select rollout model and device for this env.
+        """Sample one action from the policy using a 4-action chunk."""
         rollout_idx = min(env_id, len(self._rollout_models) - 1)
         rollout_model = self._rollout_models[rollout_idx]
-        rollout_dev   = self._rollout_devices[rollout_idx]
+        rollout_dev = self._rollout_devices[rollout_idx]
 
-        # Match agent_uninavid.py: keep collecting frames until the next
-        # actual generate() call, even while pending chunk actions are being
-        # consumed.
         if obs.get("rgb") is not None:
             self._rgb_history[env_id].append(obs["rgb"])
 
@@ -1328,8 +1459,6 @@ class UniNaVIDRLPolicy(nn.Module):
             obs["_logprob_source"] = str(logprob_source)
             return action_id, lp, cw, ci
 
-        # Match agent_uninavid.py: generate() consumes all frames collected
-        # since the previous inference call, then clears the list.
         rgb_input = list(self._rgb_history[env_id])
         if not rgb_input and obs.get("rgb") is not None:
             rgb_input = [obs["rgb"]]
@@ -1382,12 +1511,14 @@ class UniNaVIDRLPolicy(nn.Module):
         generated_ids = gen_out.sequences[0, input_token_len:].tolist()
         raw_logits = getattr(gen_out, "logits", None)
         if raw_logits is not None:
-            self._current_rollout_logprob_source = "gen_out.logits"
+            logprob_source = "gen_out.logits"
+            self._current_rollout_logprob_source = logprob_source
             raw_logits_rows = [
                 row[0].float() for row in raw_logits[: len(generated_ids)]
             ]
         else:
-            self._current_rollout_logprob_source = "fallback_raw_logits_rows"
+            logprob_source = "fallback_raw_logits_rows"
+            self._current_rollout_logprob_source = logprob_source
             raw_logits_rows = self._raw_logits_rows_for_generated_tokens(
                 input_ids=input_ids,
                 imgs=imgs,
@@ -1403,6 +1534,7 @@ class UniNaVIDRLPolicy(nn.Module):
             model=rollout_model,
             device=rollout_dev,
             env_id=env_id,
+            logprob_source=logprob_source,
         )
 
         action_id, lp, cw, ci, logprob_source = self._pending_chunk[env_id].pop(0)

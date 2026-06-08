@@ -26,6 +26,7 @@ Implementation notes
 from __future__ import annotations
 
 import glob
+import importlib.util
 import json
 import os
 import math
@@ -37,7 +38,7 @@ import types
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import imageio.v2 as imageio
@@ -89,6 +90,16 @@ from habitat_baselines.rl.ppo.ppo_trainer import PPOTrainer as HabitatPPOTrainer
 from trainer.obs_pool import EpisodeObsPool, ObsRef
 
 logger = logging.getLogger(__name__)
+
+
+def _load_deepspeed_config(config_path: str, *, micro_batch_size: int, grad_accum_steps: int, grad_clip: float) -> Dict[str, Any]:
+    with open(config_path, "r", encoding="utf-8") as f:
+        ds_config = json.load(f)
+    ds_config["train_micro_batch_size_per_gpu"] = int(micro_batch_size)
+    ds_config["gradient_accumulation_steps"] = int(grad_accum_steps)
+    ds_config["train_batch_size"] = int(micro_batch_size * grad_accum_steps)
+    ds_config["gradient_clipping"] = float(grad_clip)
+    return ds_config
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +237,10 @@ class PPONavTrainer(HabitatPPOTrainer):
         Total frame width in pixels (RGB panel + map panel side-by-side).
     video_frame_height : int
         Total frame height in pixels.
+    hf_export_on_train_end : bool
+        If True, export a HuggingFace-compatible model directory after training.
+    hf_export_dir : str or None
+        Export directory. If None, defaults to save_dir/final_hf_pretrained.
     """
 
     def __init__(
@@ -259,17 +274,24 @@ class PPONavTrainer(HabitatPPOTrainer):
         video_frame_width: int = 960,
         video_frame_height: int = 480,
         eval_episodes_per_update: int = 1,
+        use_deepspeed: bool = False,
+        deepspeed_config: Optional[str] = None,
+        hf_export_on_train_end: bool = False,
+        hf_export_dir: Optional[str] = None,
+        dataset_tag: Optional[str] = None,
+        used_episodes_json_path: Optional[str] = None,
+        initial_used_episode_keys: Optional[List[str]] = None,
     ) -> None:
         self.policy = policy
-        # Create num_envs independent environments
         self.num_envs = num_envs
         self.envs = [env_factory() for _ in range(num_envs)]
+        logger.info("[PPO] Rollout collection uses SubprocessNavEnv list (%d envs).", self.num_envs)
         self.eval_env = (eval_env_factory or env_factory)()
-        self._eval_env_id = num_envs
+        self._eval_env_id = self.num_envs
         self.eval_episodes_per_update = max(0, int(eval_episodes_per_update))
-        self.obs_list: list = [None] * num_envs  # current obs for each env
+        self.obs_list: list = [None] * self.num_envs  # current obs for each env
         self.obs_refs: List[ObsRef] = []
-        self._env_episode_ids: List[int] = [0] * num_envs
+        self._env_episode_ids: List[int] = [0] * self.num_envs
         self.obs_pool = EpisodeObsPool.get_instance()
         self.obs_pool.reset()
         self.clip_eps = clip_eps
@@ -323,13 +345,38 @@ class PPONavTrainer(HabitatPPOTrainer):
             param_groups.append({"params": backbone_params, "lr": self.base_lr})
         if value_head_params:
             param_groups.append({"params": value_head_params, "lr": self.value_head_lr})
+        self.deepspeed_enabled = False
+        self.deepspeed_engine = None
+        self._deepspeed_config_path = deepspeed_config
+        if use_deepspeed and importlib.util.find_spec("deepspeed") is not None:
+            import deepspeed  # type: ignore
 
-        self.optimizer = AdamW(param_groups, weight_decay=0.0)
+            ds_config = _load_deepspeed_config(
+                deepspeed_config or str(_TRAINER_ROOT / "Uni-NaVid" / "scripts" / "zero2.json"),
+                micro_batch_size=self.mini_batch_size,
+                grad_accum_steps=self.grad_accum_steps,
+                grad_clip=self.max_grad_norm,
+            )
+            engine, optimizer, _, _ = deepspeed.initialize(
+                model=self.policy,
+                model_parameters=param_groups,
+                config=ds_config,
+            )
+            self.deepspeed_enabled = True
+            self.deepspeed_engine = engine
+            self.policy = engine.module
+            self.optimizer = optimizer
+        else:
+            self.optimizer = AdamW(param_groups, weight_decay=0.0)
         print(
             "[PPO] Optimizer LR groups: "
             f"backbone={len(backbone_params)} params @ {self.base_lr:.2e}, "
             f"value_head={len(value_head_params)} params @ {self.value_head_lr:.2e} "
             f"(x{self.value_head_lr_mult:.1f})",
+            flush=True,
+        )
+        print(
+            f"[PPO] DeepSpeed enabled={int(self.deepspeed_enabled)}",
             flush=True,
         )
 
@@ -363,8 +410,8 @@ class PPONavTrainer(HabitatPPOTrainer):
         })
         self._rollout_action_space = gym_spaces.Discrete(4)
         self.rollout_storage: Optional[RolloutStorage] = None
-        self._hf_export_on_train_end = False
-        self._hf_export_dir: Optional[str] = None
+        self._hf_export_on_train_end = bool(hf_export_on_train_end)
+        self._hf_export_dir = hf_export_dir
         self._global_step = 0
         self._episode_count = 0
         self._episode_rewards: List[float] = []
@@ -375,7 +422,10 @@ class PPONavTrainer(HabitatPPOTrainer):
         self._eval_episode_spls: List[float] = []
         self._update_metrics: List[Dict[str, Any]] = []
         self._start_update_idx: int = 0   # overwritten by _auto_resume
-        self._resume_rollout_state: Optional[Dict[str, Any]] = None
+        self._dataset_tag: Optional[str] = str(dataset_tag) if dataset_tag else None
+        self._used_episodes_json_path: Optional[str] = used_episodes_json_path
+        self._used_episode_keys: Set[str] = set(initial_used_episode_keys or [])
+        self._used_episode_keys_dirty: bool = False
 
     # ------------------------------------------------------------------
     # Checkpoint / resume helpers
@@ -412,23 +462,6 @@ class PPONavTrainer(HabitatPPOTrainer):
                    os.path.join(ckpt_dir, "optimizer.pt"))
         torch.save(self.scheduler.state_dict(),
                    os.path.join(ckpt_dir, "scheduler.pt"))
-        torch.save(
-            {
-                "obs_pool_state": self.obs_pool.state_dict(),
-                "env_episode_ids": list(self._env_episode_ids),
-                "obs_refs": [
-                    {
-                        "env_id": int(obs_ref.env_id),
-                        "episode_id": int(obs_ref.episode_id),
-                        "obs_id": int(obs_ref.obs_id),
-                    }
-                    for obs_ref in self.obs_refs
-                ],
-                "obs_list": self.obs_list,
-                "policy_rollout_state": self.policy.get_rollout_state(),
-            },
-            os.path.join(ckpt_dir, "rollout_state.pt"),
-        )
 
     def _auto_resume(self) -> None:
         """If a checkpoint exists in save_dir, load it and restore all state."""
@@ -454,12 +487,6 @@ class PPONavTrainer(HabitatPPOTrainer):
         self._eval_episode_spls = state.get("eval_episode_spls", [])
         self._update_metrics = state.get("update_metrics", [])
         self._opt_step_count = state.get("opt_step_count", self._warmup_steps + 1)
-        rollout_state_path = os.path.join(ckpt, "rollout_state.pt")
-        if os.path.exists(rollout_state_path):
-            self._resume_rollout_state = torch.load(
-                rollout_state_path,
-                map_location="cpu",
-            )
         # Restore optimizer
         opt_path = os.path.join(ckpt, "optimizer.pt")
         optimizer_loaded = False
@@ -522,6 +549,120 @@ class PPONavTrainer(HabitatPPOTrainer):
                 logger.info("[PPO] Pruned old checkpoint: %s", d)
             except Exception as exc:
                 logger.warning("[PPO] Failed to prune %s: %s", d, exc)
+
+    def _episode_key_for_env(self, env_idx: int) -> Optional[str]:
+        if env_idx < 0 or env_idx >= len(self.envs):
+            return None
+        env = self.envs[env_idx]
+        episode_id = getattr(env, "_episode_id", None)
+        if episode_id is None:
+            return None
+        scene_id = getattr(env, "_scene_id", "unknown_scene")
+        return f"{scene_id}::{episode_id}"
+
+    def _mark_episode_used(self, env_idx: int) -> None:
+        key = self._episode_key_for_env(env_idx)
+        if not key:
+            return
+        if key in self._used_episode_keys:
+            return
+        self._used_episode_keys.add(key)
+        self._used_episode_keys_dirty = True
+
+    def _reset_rollout_envs(self) -> List[Any]:
+        return [env.reset() for env in self.envs]
+
+    def _reset_rollout_env_at(self, env_idx: int) -> Any:
+        return self.envs[env_idx].reset()
+
+    def _set_global_step_on_rollout_envs(self) -> None:
+        for env in self.envs:
+            try:
+                env.set_global_step(self._global_step)
+            except Exception:
+                pass
+
+    def _step_rollout_envs(self, action_ids: List[int]) -> List[Tuple[Any, float, bool, Dict]]:
+        def _step(args):
+            i, action_id = args
+            return self.envs[i].step(action_id)
+
+        with ThreadPoolExecutor(max_workers=self.num_envs) as ex:
+            return list(ex.map(_step, enumerate(action_ids)))
+
+    def _collect_rollout_actions(self) -> List[Tuple[int, float, List[str], int]]:
+        """Collect actions without concurrent generate() calls on one model copy."""
+        rollout_models = getattr(self.policy, "_rollout_models", [None])
+        num_rollout_models = max(1, len(rollout_models))
+
+        model_to_envs: Dict[int, List[int]] = defaultdict(list)
+        for env_id in range(self.num_envs):
+            rollout_idx = min(env_id, num_rollout_models - 1)
+            model_to_envs[rollout_idx].append(env_id)
+
+        def _act_group(env_ids: List[int]) -> List[Tuple[int, Tuple[int, float, List[str], int]]]:
+            return [
+                (env_id, self.policy.act(self.obs_list[env_id], env_id=env_id))
+                for env_id in env_ids
+            ]
+
+        actions: List[Optional[Tuple[int, float, List[str], int]]] = [None] * self.num_envs
+        if len(model_to_envs) > 1:
+            # Multiple envs can map to the same rollout model when num_envs is
+            # larger than the number of model copies.  Only parallelize across
+            # distinct model instances; generation/cache state is not safe to
+            # share between concurrent calls on one model.
+            with ThreadPoolExecutor(max_workers=len(model_to_envs)) as ex:
+                for group_results in ex.map(_act_group, model_to_envs.values()):
+                    for env_id, action in group_results:
+                        actions[env_id] = action
+        else:
+            for env_id, action in _act_group(list(range(self.num_envs))):
+                actions[env_id] = action
+
+        if any(action is None for action in actions):
+            raise RuntimeError("Failed to collect rollout actions for all envs.")
+        return [action for action in actions if action is not None]
+
+    def _save_used_episode_keys(self) -> None:
+        if not self._dataset_tag or not self._used_episodes_json_path:
+            return
+        if not self._used_episode_keys_dirty and os.path.exists(self._used_episodes_json_path):
+            return
+
+        manifest: Dict[str, Any] = {}
+        if os.path.exists(self._used_episodes_json_path):
+            try:
+                with open(self._used_episodes_json_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    manifest = loaded
+            except Exception as exc:
+                logger.warning(
+                    "[PPO] Failed to read used episodes file %s: %s",
+                    self._used_episodes_json_path,
+                    exc,
+                )
+
+        datasets = manifest.get("datasets")
+        if not isinstance(datasets, dict):
+            datasets = {}
+            manifest["datasets"] = datasets
+
+        datasets[self._dataset_tag] = {
+            "used_episode_keys": sorted(self._used_episode_keys),
+            "count": len(self._used_episode_keys),
+            "updated_at_unix": int(time.time()),
+        }
+
+        out_dir = os.path.dirname(self._used_episodes_json_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        tmp_path = self._used_episodes_json_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(tmp_path, self._used_episodes_json_path)
+        self._used_episode_keys_dirty = False
 
     def _rollout_horizon(self) -> int:
         return max(1, math.ceil(self.rollout_steps / self.num_envs))
@@ -743,16 +884,9 @@ class PPONavTrainer(HabitatPPOTrainer):
         """Full PPO training loop."""
         self._auto_resume()
         self._log_trainable_modules_and_lrs()
-        if self._resume_rollout_state is not None:
-            logger.warning(
-                "[PPO] Found saved rollout_state.pt, but exact in-progress episode "
-                "resume also requires environment simulator state. Starting a fresh "
-                "rollout context for the environments while keeping model/optimizer "
-                "checkpoint state."
-            )
 
         self.obs_pool.reset()
-        self.obs_list = [env.reset() for env in self.envs]
+        self.obs_list = self._reset_rollout_envs()
         self._env_episode_ids = [0] * self.num_envs
         self.obs_refs = [
             self.obs_pool.add_obs(
@@ -806,6 +940,7 @@ class PPONavTrainer(HabitatPPOTrainer):
             ep_rewards_this_update: List[float] = []
             ep_successes_this_update: List[float] = []
             ep_spls_this_update: List[float] = []
+            update_total_reward = 0.0
 
             steps_collected = 0
             rollout_transitions: List[Transition] = []
@@ -813,25 +948,9 @@ class PPONavTrainer(HabitatPPOTrainer):
             active_chunks: List[Optional[ActiveChunk]] = [None] * self.num_envs
             while steps_collected < self.rollout_steps:
                 # Sync global step to reward calculators (via subprocess-safe method)
-                for env in self.envs:
-                    try:
-                        env.set_global_step(self._global_step)
-                    except Exception:
-                        pass  # best-effort; not critical if unsupported
+                self._set_global_step_on_rollout_envs()
 
-                # Get actions — parallel if models live on different GPUs
-                multi_gpu = len(set(self.policy._rollout_devices)) > 1
-                if multi_gpu and self.num_envs > 1:
-                    with ThreadPoolExecutor(max_workers=self.num_envs) as ex:
-                        actions = list(ex.map(
-                            lambda i: self.policy.act(self.obs_list[i], env_id=i),
-                            range(self.num_envs),
-                        ))
-                else:
-                    actions = [
-                        self.policy.act(self.obs_list[i], env_id=i)
-                        for i in range(self.num_envs)
-                    ]
+                actions = self._collect_rollout_actions()
 
                 chunk_start_env_ids = [
                     i for i, (_, _, _, chunk_idx) in enumerate(actions)
@@ -847,13 +966,9 @@ class PPONavTrainer(HabitatPPOTrainer):
                         for env_id, value in zip(chunk_start_env_ids, chunk_start_values)
                     }
 
-                # Step all envs in parallel (CPU-bound Habitat simulation)
-                def _step(args):
-                    i, (action_id, *_) = args
-                    return self.envs[i].step(action_id)
-
-                with ThreadPoolExecutor(max_workers=self.num_envs) as ex:
-                    results = list(ex.map(_step, enumerate(actions)))
+                # Step all envs in parallel through SubprocessNavEnv workers.
+                action_ids = [int(action_id) for action_id, *_ in actions]
+                results = self._step_rollout_envs(action_ids)
 
                 # Process transitions in the same step-major order as RolloutStorage.
                 for i, ((action_id, log_prob, chunk_words, chunk_idx),
@@ -882,6 +997,7 @@ class PPONavTrainer(HabitatPPOTrainer):
                     active_chunk.log_prob += float(log_prob)
                     active_chunk.reward += float(reward)
                     ep_rewards[i] += reward
+                    update_total_reward += float(reward)
                     for k, v in info.items():
                         if k.startswith("r_"):
                             active_chunk.reward_info[k] = (
@@ -925,6 +1041,7 @@ class PPONavTrainer(HabitatPPOTrainer):
                     )
 
                     if done:
+                        self._mark_episode_used(i)
                         rollout_transitions.append(
                             self._finalize_active_chunk(active_chunk, done=True)
                         )
@@ -959,7 +1076,7 @@ class PPONavTrainer(HabitatPPOTrainer):
                         self._episode_count += 1
                         completed_episode_ids[i].add(self._env_episode_ids[i])
                         self._env_episode_ids[i] += 1
-                        self.obs_list[i] = self.envs[i].reset()
+                        self.obs_list[i] = self._reset_rollout_env_at(i)
                         self.obs_refs[i] = self.obs_pool.add_obs(
                             env_id=i,
                             episode_id=self._env_episode_ids[i],
@@ -1051,7 +1168,10 @@ class PPONavTrainer(HabitatPPOTrainer):
 
                 indices = np.random.permutation(len(self.buffer))
                 num_mb = math.ceil(len(indices) / self.mini_batch_size)
-                self.optimizer.zero_grad()
+                if self.deepspeed_enabled:
+                    self.deepspeed_engine.zero_grad()
+                else:
+                    self.optimizer.zero_grad()
                 accum_count = 0
 
                 for mb_start in range(0, len(indices), self.mini_batch_size):
@@ -1185,13 +1305,25 @@ class PPONavTrainer(HabitatPPOTrainer):
                     if not torch.isfinite(loss):
                         _raise_nonfinite("total_loss", loss.reshape(1))
 
-                    loss.backward()
+                    if self.deepspeed_enabled:
+                        self.deepspeed_engine.backward(loss)
+                    else:
+                        loss.backward()
 
                     policy_losses.append(policy_loss.item())
                     value_values.append(vals.mean().item() if vals is not None else 0.0)
                     entropies.append(ent.mean().item())
 
                     accum_count += 1
+                    if self.deepspeed_enabled:
+                        is_boundary = self.deepspeed_engine.is_gradient_accumulation_boundary()
+                        self.deepspeed_engine.step()
+                        if is_boundary:
+                            self._opt_step_count += 1
+                            self.scheduler.step()
+                        accum_count = 0
+                        continue
+
                     if accum_count % self.grad_accum_steps == 0 or \
                             mb_start + self.mini_batch_size >= len(indices):
                         torch.nn.utils.clip_grad_norm_(
@@ -1309,6 +1441,7 @@ class PPONavTrainer(HabitatPPOTrainer):
                 "time_sec": float(elapsed),
                 "global_step": int(self._global_step),
                 "episodes": int(self._episode_count),
+                "update_total_reward": float(update_total_reward),
                 "recent_episodes": int(len(recent_r)),
                 "recent_successes": int(sum(recent_sr)) if recent_sr else 0,
                 "mean_reward": float(np.mean(recent_r)) if recent_r else 0.0,
@@ -1338,16 +1471,16 @@ class PPONavTrainer(HabitatPPOTrainer):
                     f"global_step={self._global_step}  "
                     f"episodes={self._episode_count}\n"
                     f"  Episode stats (last {len(recent_r)}):\n"
-                    f"    mean_reward  = {np.mean(recent_r) if recent_r else 0.0:+.4f}\n"
-                    f"    success_rate = {np.mean(recent_sr) if recent_sr else 0.0:.4f}  "
+                    f"    SR  = {np.mean(recent_sr) if recent_sr else 0.0:.4f}  "
                     f"({int(sum(recent_sr))}/{len(recent_sr)} episodes)\n"
-                    f"    mean_SPL     = {np.mean(recent_spl) if recent_spl else 0.0:.4f}\n"
+                    f"    SPL = {np.mean(recent_spl) if recent_spl else 0.0:.4f}\n"
                     f"  Eval (after update):\n"
                     f"    eval_reward  = {eval_reward_mean:+.4f}\n"
                     f"    eval_success = {eval_success_mean:.4f}\n"
                     f"    eval_SPL     = {eval_spl_mean:.4f}\n"
                     f"    eval_steps   = {eval_steps_mean:.1f}\n"
                     f"  Loss (this update):\n"
+                    f"    total_reward = {update_total_reward:+.6f}\n"
                     f"    policy_loss  = {mean_ploss:.6f}\n"
                     f"    V            = {mean_v:.6f}\n"
                     f"    entropy      = {mean_ent:.6f}\n"
@@ -1369,6 +1502,7 @@ class PPONavTrainer(HabitatPPOTrainer):
                 # training can be resumed later with --resume.
                 self._start_update_idx = update_idx + 1
                 self._save_trainer_state(ckpt_dir)
+                self._save_used_episode_keys()
                 logger.info("[PPO] Checkpoint saved → %s", ckpt_dir)
                 self._prune_checkpoints()
 
@@ -1377,6 +1511,7 @@ class PPONavTrainer(HabitatPPOTrainer):
         self.policy.save_policy(final_dir)
         self._start_update_idx = self.total_updates
         self._save_trainer_state(final_dir)
+        self._save_used_episode_keys()
 
         if self._hf_export_on_train_end:
             export_dir = self._hf_export_dir or os.path.join(self.save_dir, "final_hf_pretrained")

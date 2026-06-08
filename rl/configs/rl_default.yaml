@@ -46,13 +46,15 @@ ppo:
   rollout_steps: 256           # transitions collected before each update
   mini_batch_size: 4           # raised from 1; reduces advantage noise
   grad_accum_steps: 4          # effective batch = mini_batch_size * grad_accum_steps = 16
+  use_deepspeed: true
+  deepspeed_config: /home/aozhou/shixiongbo/navid_ws/Uni-NaVid/scripts/zero2.json
 
   total_updates: 2000          # total outer PPO iterations
   warmup_steps: 480             # linear LR warmup
   save_interval: 100           # checkpoint every N updates
   save_limit: 2                # max saved update_XXXXX ckpts (0 = unlimited)
   log_interval: 5              # log every N updates
-  eval_episodes_per_update: 1  # run N complete eval episodes after each PPO update
+  eval_episodes_per_update: 0  # run N complete eval episodes after each PPO update
 
 # ---- Environment ------------------------------------------
 env:
@@ -63,37 +65,42 @@ env:
 
 # ---- Reward function parameters ---------------------------
 reward:
+  # This section enumerates the full set of RewardCalculator kwargs.
+  # The values below are the experiment defaults loaded from YAML.
+
   # --- Frontier shaping -----------------------------------------
-  # Exploration follows ApexNav-style switching:
-  # semantic-guided when frontier values are clearly separable,
-  # otherwise geometry-prior (closest frontier).
-  # In semantic-guided mode, the immediate best frontier is approximated
-  # as the nearest frontier inside the high-value subset.
-  frontier_w: 1.0
+  # Exploration reward softly blends semantic and geometry cues.
+  # A semantic confidence alpha is computed from frontier score spread,
+  # then used to interpolate between semantic value and geodesic proximity.
+  # The previous frontier receives a small hysteresis bonus to reduce
+  # reward-target switching.
+  frontier_w: 0.5
   frontier_scale: 2.5
   frontier_clip: 0.6
   frontier_value_radius_m: 0.5
   frontier_sigma_threshold: 0.015
   frontier_max_to_mean_threshold: 1.10
   frontier_max_to_mean_percentage: 0.90
+  frontier_softmax_temperature: 0.25 # sharpness of alpha's logistic smoothing
 
   # --- Target shaping -------------------------------------------
   # After the target is detected, switch to a sticky target phase
   # and reward progress toward Habitat's target view points.
-  # Detection uses semantic visibility when available and falls back
-  # to a distance-to-viewpoint proxy otherwise.
+  # Detection is triggered only when the target is visible in the
+  # semantic sensor view (pixel-count threshold below).
   target_w: 1.0
   target_scale: 3.0
   target_clip: 0.8
   target_visible_min_pixels: 32
-  target_viewpoint_detect_distance: 1.5
+  target_viewpoint_detect_distance: 1.5  # legacy/no-op; kept for config compatibility
 
   # --- ESDF (static weight, no warmup ramp) ----------------------
   # Max per-step penalty = esdf_weight * esdf_collision_penalty = 0.15 * -1.0 = -0.15
   esdf_safety_margin: 0.2      # metres; below this distance -> penalty
   esdf_collision_penalty: -1.0 # max magnitude (multiplied by esdf_weight)
   esdf_clearance_bonus: 0.0    # optional bonus for being far from walls (0 = off)
-  esdf_weight: 0.15            # fixed weight
+  # esdf_weight: 0.15            # fixed weight
+  esdf_weight: 0.0             # ablation: disabled
   esdf_map_resolution: 0.05    # metres/pixel
   esdf_map_size: 20.0          # map extent (metres)
   esdf_inflation: 0.1
@@ -128,9 +135,9 @@ sensor_meta:
   width: 640.0
   height: 480.0
   hfov: 79.0                   # degrees
-  min_depth: 0.5               # metres
+  min_depth: 0.0               # metres
   max_depth: 5.0               # metres
-  camera_height: 1.5           # metres above ground
+  camera_height: 0.88           # metres above ground
   agent_radius: 0.18           # metres
   normalize_depth: true
 

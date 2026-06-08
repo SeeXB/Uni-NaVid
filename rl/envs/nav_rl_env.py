@@ -18,6 +18,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+import logging
+import heapq
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -40,6 +42,8 @@ for _p in (_RL_ROOT, _NAVID_WS_ROOT):
 from map_manager import MapManager                                   # type: ignore
 from rewards.reward_calculator import RewardCalculator
 from utils.video_recorder import EpisodeVideoRecorder               # type: ignore
+
+logger = logging.getLogger(__name__)
 
 
 class NavRLEnv:
@@ -80,6 +84,7 @@ class NavRLEnv:
         self.map_patch_size = map_patch_size
 
         self._episode_id: Optional[str] = None
+        self._scene_id: Optional[str] = None
         self._step_count: int = 0
         self._done: bool = True
         self._last_obs: Optional[Dict] = None
@@ -95,9 +100,8 @@ class NavRLEnv:
             1,
             int(getattr(self._reward_calc, "target_visible_min_pixels", 32)),
         )
-        self._target_viewpoint_detect_distance: float = float(
-            getattr(self._reward_calc, "target_viewpoint_detect_distance", 1.5)
-        )
+        self._warned_frontier_euclidean_fallback: bool = False
+        self._logged_frontier_geodesic_debug: bool = False
 
     # ------------------------------------------------------------------
     # Gym-like interface
@@ -112,8 +116,11 @@ class NavRLEnv:
         obs = self._env.reset()
         episode = self._env.current_episode
         self._episode_id = getattr(episode, "episode_id", "unknown")
+        self._scene_id = getattr(episode, "scene_id", "unknown")
         self._step_count = 0
         self._done = False
+        self._warned_frontier_euclidean_fallback = False
+        self._logged_frontier_geodesic_debug = False
 
         # Extract target object and reset maps + reward
         goal = (
@@ -139,6 +146,7 @@ class NavRLEnv:
 
         self._last_obs = obs
         self._last_info = self._augment_info_with_target_state(self._env.get_metrics(), obs)
+        self._last_info = self._augment_info_with_frontier_state(self._last_info)
         return self._build_policy_obs(obs)
 
     def step(self, action_id: int) -> Tuple[Dict[str, Any], float, bool, Dict]:
@@ -162,6 +170,7 @@ class NavRLEnv:
         """
         assert not self._done, "Environment already done; call reset() first."
 
+        prev_sim_agent_pos = self._get_sim_agent_position(self._resolve_sim())
         raw_obs = self._env.step({"action": action_id})
         info = self._augment_info_with_target_state(self._env.get_metrics(), raw_obs)
         self._step_count += 1
@@ -173,6 +182,7 @@ class NavRLEnv:
             raw_obs.get("gps"),
             raw_obs.get("compass"),
         )
+        info = self._augment_info_with_frontier_state(info, prev_agent_pos=prev_sim_agent_pos)
 
         # Determine termination
         success = bool(info.get("success", False))
@@ -186,7 +196,7 @@ class NavRLEnv:
         # robot_xy is cached by map_manager after every update_from_observation.
         # ------------------------------------------------------------------
         agent_xy = self._map_manager.robot_xy
-        reward, breakdown = self._reward_calc.compute(
+        task_reward, costs, breakdown = self._reward_calc.compute(
             value_map=self._map_manager._value_map,
             obstacle_map=self._map_manager._obstacle_map,
             agent_xy=agent_xy,
@@ -194,6 +204,7 @@ class NavRLEnv:
             info=info,
         )
 
+        info.update(costs)
         info.update(breakdown)
         info["step"] = self._step_count
 
@@ -220,11 +231,21 @@ class NavRLEnv:
             )
         # --------------------------------------------------------------------
 
-        return policy_obs, reward, self._done, info
+        return policy_obs, task_reward, self._done, info
 
     @property
     def done(self) -> bool:
         return self._done
+
+    def close(self) -> None:
+        if self._recorder is not None:
+            try:
+                self._recorder.close()
+            finally:
+                self._recorder = None
+        close_fn = getattr(self._env, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     # ------------------------------------------------------------------
     # Observation packaging
@@ -404,7 +425,6 @@ class NavRLEnv:
         info_dict = dict(info)
         visible_pixels = 0
         semantic_target_detected = False
-        distance_target_detected = False
         semantic_id_visible_pixels = 0
         semantic_name_visible_pixels = 0
 
@@ -432,21 +452,10 @@ class NavRLEnv:
             semantic_target_detected = visible_pixels >= self._target_visible_min_pixels
 
         distance_to_goal = info_dict.get("distance_to_goal", None)
-        try:
-            distance_target_detected = (
-                float(distance_to_goal) <= self._target_viewpoint_detect_distance
-            )
-        except (TypeError, ValueError):
-            distance_target_detected = False
-
-        target_detected = semantic_target_detected or distance_target_detected
+        target_detected = semantic_target_detected
         semantic_source = f'semantic_{self._target_detection_mode}'
-        if semantic_target_detected and distance_target_detected:
-            target_detected_source = f'{semantic_source}+distance'
-        elif semantic_target_detected:
+        if semantic_target_detected:
             target_detected_source = semantic_source
-        elif distance_target_detected:
-            target_detected_source = 'distance'
         else:
             target_detected_source = 'none'
 
@@ -454,12 +463,508 @@ class NavRLEnv:
         info_dict["target_detected_source"] = target_detected_source
         info_dict["target_detection_mode"] = self._target_detection_mode
         info_dict["semantic_target_detected"] = bool(semantic_target_detected)
-        info_dict["distance_target_detected"] = bool(distance_target_detected)
+        info_dict["distance_target_detected"] = False
         info_dict["target_visible_pixels"] = int(visible_pixels)
         info_dict["target_visible_pixels_by_id"] = int(semantic_id_visible_pixels)
         info_dict["target_visible_pixels_by_name"] = int(semantic_name_visible_pixels)
         info_dict["target_goal_count"] = int(len(self._target_goal_ids))
         info_dict["target_match_id_count"] = int(len(self._target_match_ids))
+        info_dict["goal_geodesic_distance"] = distance_to_goal
+        return info_dict
+
+    def _compute_frontier_geodesic_distances(
+        self,
+        frontiers: np.ndarray,
+        start_pos: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, str]:
+        robot_xy_vec = self._resolve_frontier_start_xy(start_pos)
+        robot_xy = robot_xy_vec.reshape(1, 2)
+        euclidean = np.linalg.norm(frontiers - robot_xy, axis=1).astype(np.float32)
+
+        grid_distances = self._compute_frontier_grid_distances(frontiers, robot_xy_vec)
+        if grid_distances is not None and np.any(np.isfinite(grid_distances)):
+            success_mask = np.isfinite(grid_distances)
+            if np.all(success_mask):
+                return grid_distances, "grid_geodesic"
+
+            mixed = euclidean.copy()
+            mixed[success_mask] = grid_distances[success_mask]
+            if not self._warned_frontier_euclidean_fallback:
+                scene_id = self._scene_id or "unknown_scene"
+                episode_id = self._episode_id or "unknown_episode"
+                logger.warning(
+                    "[NavRLEnv] Frontier grid geodesic partially unavailable; using euclidean fallback for %d/%d frontiers "
+                    "(scene=%s, episode=%s).",
+                    int(np.count_nonzero(~success_mask)),
+                    len(frontiers),
+                    scene_id,
+                    episode_id,
+                )
+                self._warned_frontier_euclidean_fallback = True
+            return mixed, "mixed_grid_euclidean"
+
+        if not self._warned_frontier_euclidean_fallback:
+            scene_id = self._scene_id or "unknown_scene"
+            episode_id = self._episode_id or "unknown_episode"
+            logger.warning(
+                "[NavRLEnv] Frontier grid geodesic unavailable; falling back to euclidean distance "
+                "(scene=%s, episode=%s, frontier_count=%d).",
+                scene_id,
+                episode_id,
+                len(frontiers),
+            )
+            self._warned_frontier_euclidean_fallback = True
+        return euclidean, "euclidean"
+
+    def _resolve_frontier_start_xy(self, start_pos: Optional[np.ndarray]) -> np.ndarray:
+        if start_pos is None:
+            return np.asarray(self._map_manager.robot_xy, dtype=np.float32).reshape(2)
+
+        start = np.asarray(start_pos, dtype=np.float32).reshape(-1)
+        if start.size >= 3:
+            return np.asarray([start[0], -start[2]], dtype=np.float32)
+        if start.size >= 2:
+            return start[:2].astype(np.float32)
+        return np.asarray(self._map_manager.robot_xy, dtype=np.float32).reshape(2)
+
+    def _compute_frontier_grid_distances(
+        self,
+        frontiers: np.ndarray,
+        start_xy: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        obstacle_map = getattr(self._map_manager, "_obstacle_map", None)
+        if obstacle_map is None:
+            return None
+
+        navigable = getattr(obstacle_map, "_navigable_map", None)
+        explored = getattr(obstacle_map, "explored_area", None)
+        if navigable is None or explored is None:
+            return None
+
+        traversable = np.logical_and(
+            np.asarray(navigable, dtype=bool),
+            np.asarray(explored, dtype=bool),
+        )
+        if traversable.ndim != 2 or not np.any(traversable):
+            return None
+
+        start_px = obstacle_map._xy_to_px(np.asarray(start_xy, dtype=np.float32).reshape(1, 2))[0]
+        start_rc = self._px_to_row_col(start_px, traversable.shape)
+        start_cell = self._snap_to_traversable_cell(traversable, start_rc)
+        if start_cell is None:
+            return None
+
+        frontier_pxs = obstacle_map._xy_to_px(np.asarray(frontiers, dtype=np.float32).reshape(-1, 2))
+        frontier_cells = [
+            self._snap_to_traversable_cell(traversable, self._px_to_row_col(px, traversable.shape))
+            for px in frontier_pxs
+        ]
+        if not any(cell is not None for cell in frontier_cells):
+            return None
+
+        pending_goals = {cell for cell in frontier_cells if cell is not None}
+        distances = self._dijkstra_grid_distances(
+            traversable=traversable,
+            start_cell=start_cell,
+            pending_goals=pending_goals,
+            meters_per_cell=1.0 / float(obstacle_map.pixels_per_meter),
+        )
+        out = np.full((len(frontiers),), np.inf, dtype=np.float32)
+        for idx, cell in enumerate(frontier_cells):
+            if cell is None:
+                continue
+            dist = distances[cell]
+            if np.isfinite(dist):
+                out[idx] = np.float32(dist)
+        return out
+
+    def _px_to_row_col(self, px: np.ndarray, shape: Tuple[int, int]) -> Tuple[int, int]:
+        col = int(np.clip(int(px[0]), 0, shape[1] - 1))
+        row = int(np.clip(int(px[1]), 0, shape[0] - 1))
+        return row, col
+
+    def _snap_to_traversable_cell(
+        self,
+        traversable: np.ndarray,
+        cell: Tuple[int, int],
+        max_radius: int = 12,
+    ) -> Optional[Tuple[int, int]]:
+        row, col = cell
+        h, w = traversable.shape
+        if 0 <= row < h and 0 <= col < w and traversable[row, col]:
+            return cell
+
+        for radius in range(1, max_radius + 1):
+            row_min = max(0, row - radius)
+            row_max = min(h, row + radius + 1)
+            col_min = max(0, col - radius)
+            col_max = min(w, col + radius + 1)
+            window = traversable[row_min:row_max, col_min:col_max]
+            candidates = np.argwhere(window)
+            if candidates.size == 0:
+                continue
+            candidates[:, 0] += row_min
+            candidates[:, 1] += col_min
+            deltas = candidates - np.asarray([[row, col]])
+            best_idx = int(np.argmin(np.sum(deltas * deltas, axis=1)))
+            best = candidates[best_idx]
+            return int(best[0]), int(best[1])
+        return None
+
+    def _dijkstra_grid_distances(
+        self,
+        *,
+        traversable: np.ndarray,
+        start_cell: Tuple[int, int],
+        pending_goals: set[Tuple[int, int]],
+        meters_per_cell: float,
+    ) -> np.ndarray:
+        h, w = traversable.shape
+        distances = np.full((h, w), np.inf, dtype=np.float32)
+        start_row, start_col = start_cell
+        distances[start_row, start_col] = 0.0
+        heap: List[Tuple[float, int, int]] = [(0.0, start_row, start_col)]
+        remaining = set(pending_goals)
+        neighbor_offsets = (
+            (-1, 0, meters_per_cell),
+            (1, 0, meters_per_cell),
+            (0, -1, meters_per_cell),
+            (0, 1, meters_per_cell),
+            (-1, -1, math.sqrt(2.0) * meters_per_cell),
+            (-1, 1, math.sqrt(2.0) * meters_per_cell),
+            (1, -1, math.sqrt(2.0) * meters_per_cell),
+            (1, 1, math.sqrt(2.0) * meters_per_cell),
+        )
+
+        while heap and remaining:
+            curr_dist, row, col = heapq.heappop(heap)
+            if curr_dist > float(distances[row, col]):
+                continue
+            remaining.discard((row, col))
+
+            for d_row, d_col, step_cost in neighbor_offsets:
+                nxt_row = row + d_row
+                nxt_col = col + d_col
+                if nxt_row < 0 or nxt_row >= h or nxt_col < 0 or nxt_col >= w:
+                    continue
+                if not traversable[nxt_row, nxt_col]:
+                    continue
+                new_dist = curr_dist + step_cost
+                if new_dist >= float(distances[nxt_row, nxt_col]):
+                    continue
+                distances[nxt_row, nxt_col] = new_dist
+                heapq.heappush(heap, (new_dist, nxt_row, nxt_col))
+        return distances
+
+    def _resolve_sim(self) -> Optional[Any]:
+        candidates = [
+            self._env,
+            getattr(self._env, "habitat_env", None),
+            getattr(self._env, "_env", None),
+        ]
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            for attr_name in ("sim", "_sim"):
+                sim = getattr(candidate, attr_name, None)
+                if sim is not None:
+                    return sim
+        return None
+
+    def _try_sim_geodesic_distances(
+        self,
+        sim: Any,
+        frontiers: np.ndarray,
+        start_pos: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        query_start_pos = start_pos
+        if query_start_pos is None:
+            query_start_pos = self._get_sim_agent_position(sim)
+        if query_start_pos is None or query_start_pos.size < 3:
+            return None
+
+        goal_positions = self._frontiers_to_sim_positions(frontiers, query_start_pos)
+        if goal_positions is None:
+            return None
+
+        distances = np.full((len(frontiers),), np.inf, dtype=np.float32)
+
+        pathfinder = getattr(sim, "pathfinder", None)
+        if pathfinder is None:
+            pathfinder = getattr(sim, "_pathfinder", None)
+        if pathfinder is None:
+            return None
+
+        try:
+            import habitat_sim  # type: ignore
+        except Exception:
+            return None
+
+        if not hasattr(pathfinder, "find_path"):
+            return None
+
+        start_query = self._maybe_snap_point(pathfinder, query_start_pos)
+        if start_query is None:
+            start_query = query_start_pos
+
+        failed_indices: List[int] = []
+        for idx, goal_pos in enumerate(goal_positions):
+            goal_query = self._maybe_snap_point(pathfinder, goal_pos)
+            if goal_query is None:
+                goal_query = goal_pos
+            try:
+                shortest_path = habitat_sim.ShortestPath()
+                shortest_path.requested_start = start_query
+                shortest_path.requested_end = goal_query
+                found = pathfinder.find_path(shortest_path)
+            except Exception:
+                failed_indices.append(idx)
+                continue
+            if found:
+                dist = self._safe_distance(getattr(shortest_path, "geodesic_distance", None))
+                if dist is not None:
+                    distances[idx] = dist
+                    continue
+            failed_indices.append(idx)
+
+        if failed_indices:
+            self._log_frontier_geodesic_debug(
+                pathfinder=pathfinder,
+                start_pos=query_start_pos,
+                frontiers=frontiers,
+                goal_positions=goal_positions,
+                sample_indices=failed_indices,
+                success_count=int(np.count_nonzero(np.isfinite(distances))),
+            )
+
+        if np.any(np.isfinite(distances)):
+            return distances
+        return None
+
+    def _get_sim_agent_position(self, sim: Any) -> Optional[np.ndarray]:
+        get_agent_state = getattr(sim, "get_agent_state", None)
+        if callable(get_agent_state):
+            try:
+                state = get_agent_state()
+                pos = getattr(state, "position", None)
+                if pos is not None:
+                    return np.asarray(pos, dtype=np.float32).reshape(-1)
+            except Exception:
+                pass
+
+        agents = getattr(sim, "agents", None)
+        if agents:
+            try:
+                state = agents[0].state
+                pos = getattr(state, "position", None)
+                if pos is not None:
+                    return np.asarray(pos, dtype=np.float32).reshape(-1)
+            except Exception:
+                pass
+
+        return None
+
+    def _frontiers_to_sim_positions(
+        self,
+        frontiers: np.ndarray,
+        start_pos: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        if frontiers.size == 0 or start_pos.size < 3:
+            return None
+        agent_height = float(start_pos[1])
+        return np.stack(
+            [
+                frontiers[:, 0],
+                np.full((len(frontiers),), agent_height, dtype=np.float32),
+                -frontiers[:, 1],
+            ],
+            axis=1,
+        ).astype(np.float32)
+
+    def _log_frontier_geodesic_debug(
+        self,
+        *,
+        pathfinder: Any,
+        start_pos: np.ndarray,
+        frontiers: np.ndarray,
+        goal_positions: np.ndarray,
+        sample_indices: Optional[List[int]] = None,
+        success_count: Optional[int] = None,
+    ) -> None:
+        if self._logged_frontier_geodesic_debug:
+            return
+
+        self._logged_frontier_geodesic_debug = True
+
+        start_snap = self._maybe_snap_point(pathfinder, start_pos)
+        start_nav = self._maybe_is_navigable(pathfinder, start_pos)
+        start_snap_nav = self._maybe_is_navigable(pathfinder, start_snap)
+        start_island = self._maybe_get_island(pathfinder, start_pos)
+        start_snap_island = self._maybe_get_island(pathfinder, start_snap)
+
+        scene_id = self._scene_id or "unknown_scene"
+        episode_id = self._episode_id or "unknown_episode"
+        logger.warning(
+            "[NavRLEnv][geodesic-debug] scene=%s episode=%s frontier_count=%d success_count=%s start=%s "
+            "start_snap=%s start_nav=%s start_snap_nav=%s start_island=%s start_snap_island=%s",
+            scene_id,
+            episode_id,
+            len(frontiers),
+            "unknown" if success_count is None else success_count,
+            self._fmt_vec(start_pos),
+            self._fmt_vec(start_snap),
+            start_nav,
+            start_snap_nav,
+            start_island,
+            start_snap_island,
+        )
+
+        sample_source = sample_indices if sample_indices is not None and len(sample_indices) > 0 else list(range(len(frontiers)))
+        for idx in sample_source[:3]:
+            frontier_xy = frontiers[idx]
+            goal_pos = goal_positions[idx]
+            goal_snap = self._maybe_snap_point(pathfinder, goal_pos)
+            goal_nav = self._maybe_is_navigable(pathfinder, goal_pos)
+            goal_snap_nav = self._maybe_is_navigable(pathfinder, goal_snap)
+            goal_island = self._maybe_get_island(pathfinder, goal_pos)
+            goal_snap_island = self._maybe_get_island(pathfinder, goal_snap)
+            direct_found, direct_dist = self._try_shortest_path(pathfinder, start_pos, goal_pos)
+            snapped_found, snapped_dist = self._try_shortest_path(
+                pathfinder,
+                start_snap if start_snap is not None else start_pos,
+                goal_snap if goal_snap is not None else goal_pos,
+            )
+
+            logger.warning(
+                "[NavRLEnv][geodesic-debug][sample %d] frontier_xy=%s goal=%s goal_snap=%s "
+                "goal_nav=%s goal_snap_nav=%s goal_island=%s goal_snap_island=%s "
+                "direct_found=%s direct_dist=%s snapped_found=%s snapped_dist=%s",
+                idx,
+                self._fmt_vec(frontier_xy),
+                self._fmt_vec(goal_pos),
+                self._fmt_vec(goal_snap),
+                goal_nav,
+                goal_snap_nav,
+                goal_island,
+                goal_snap_island,
+                direct_found,
+                direct_dist,
+                snapped_found,
+                snapped_dist,
+            )
+
+    def _try_shortest_path(
+        self,
+        pathfinder: Any,
+        start_pos: Optional[np.ndarray],
+        goal_pos: Optional[np.ndarray],
+    ) -> Tuple[Optional[bool], Optional[float]]:
+        if start_pos is None or goal_pos is None:
+            return None, None
+        if not np.all(np.isfinite(np.asarray(start_pos))) or not np.all(np.isfinite(np.asarray(goal_pos))):
+            return None, None
+        try:
+            import habitat_sim  # type: ignore
+            shortest_path = habitat_sim.ShortestPath()
+            shortest_path.requested_start = start_pos
+            shortest_path.requested_end = goal_pos
+            found = bool(pathfinder.find_path(shortest_path))
+            distance = self._safe_distance(getattr(shortest_path, "geodesic_distance", None))
+            return found, distance
+        except Exception:
+            return None, None
+
+    def _maybe_snap_point(
+        self,
+        pathfinder: Any,
+        point: Optional[np.ndarray],
+    ) -> Optional[np.ndarray]:
+        if point is None or not hasattr(pathfinder, "snap_point"):
+            return None
+        try:
+            snapped = np.asarray(pathfinder.snap_point(point), dtype=np.float32).reshape(-1)
+        except Exception:
+            return None
+        if snapped.size == 0 or not np.all(np.isfinite(snapped)):
+            return None
+        return snapped
+
+    def _maybe_is_navigable(
+        self,
+        pathfinder: Any,
+        point: Optional[np.ndarray],
+    ) -> Optional[bool]:
+        if point is None or not hasattr(pathfinder, "is_navigable"):
+            return None
+        try:
+            return bool(pathfinder.is_navigable(point))
+        except Exception:
+            return None
+
+    def _maybe_get_island(
+        self,
+        pathfinder: Any,
+        point: Optional[np.ndarray],
+    ) -> Optional[int]:
+        if point is None or not hasattr(pathfinder, "get_island"):
+            return None
+        try:
+            return int(pathfinder.get_island(point))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fmt_vec(value: Optional[np.ndarray]) -> str:
+        if value is None:
+            return "None"
+        arr = np.asarray(value, dtype=np.float32).reshape(-1)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            return f"invalid({arr.tolist()})"
+        return np.array2string(arr, precision=3, suppress_small=True)
+
+    @staticmethod
+    def _safe_distance(value: Any) -> Optional[float]:
+        if isinstance(value, (list, tuple, np.ndarray)):
+            arr = np.asarray(value, dtype=np.float32).reshape(-1)
+            if arr.size != 1:
+                return None
+            value = float(arr[0])
+        try:
+            distance = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(distance):
+            return None
+        return distance
+
+    def _augment_info_with_frontier_state(
+        self,
+        info: Dict[str, Any],
+        prev_agent_pos: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        info_dict = dict(info)
+        raw_frontiers = getattr(self._map_manager._obstacle_map, "frontiers", None)
+        if raw_frontiers is None:
+            info_dict["frontier_geodesic_distances"] = []
+            info_dict["frontier_prev_geodesic_distances"] = []
+            info_dict["frontier_distance_type"] = "none"
+            return info_dict
+
+        frontiers = np.asarray(raw_frontiers, dtype=np.float32)
+        if frontiers.size == 0:
+            info_dict["frontier_geodesic_distances"] = []
+            info_dict["frontier_prev_geodesic_distances"] = []
+            info_dict["frontier_distance_type"] = "none"
+            return info_dict
+
+        frontiers = frontiers.reshape(-1, 2)
+        distances, distance_type = self._compute_frontier_geodesic_distances(frontiers)
+        prev_distances = np.asarray([], dtype=np.float32)
+        if prev_agent_pos is not None:
+            prev_distances, _ = self._compute_frontier_geodesic_distances(frontiers, start_pos=prev_agent_pos)
+        info_dict["frontier_geodesic_distances"] = distances.astype(np.float32).tolist()
+        info_dict["frontier_prev_geodesic_distances"] = prev_distances.astype(np.float32).tolist()
+        info_dict["frontier_distance_type"] = distance_type
         return info_dict
 
     # ------------------------------------------------------------------

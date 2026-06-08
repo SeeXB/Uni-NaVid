@@ -1,0 +1,61 @@
+# @package _global_
+
+defaults:
+  - /habitat: habitat_config_base
+  - /habitat/task: objectnav
+  - /habitat/simulator/agents@habitat.simulator.agents.main_agent: rgbds_agent
+  - /habitat/dataset/objectnav: hm3d
+  - /habitat/task/lab_sensors:
+      - compass_sensor
+      - gps_sensor
+  - _self_
+
+habitat:
+  seed: 42
+  environment:
+    max_episode_steps: 250
+    iterator_options:
+      max_scene_repeat_steps: 250
+  simulator:
+    turn_angle: 30
+    forward_step_size: 0.25
+    action_space_config: "v1"
+    agents:
+      main_agent:
+        sim_sensors:
+          rgb_sensor:
+            width: 640
+            height: 480
+            hfov: 79
+            position: [0, 0.88, 0]
+          depth_sensor:
+            width: 640
+            height: 480
+            hfov: 79
+            min_depth: 0.0
+            max_depth: 5.0
+            position: [0, 0.88, 0]
+          semantic_sensor:
+            width: 640
+            height: 480
+            hfov: 79
+            position: [0, 0.88, 0]
+        height: 0.88
+    habitat_sim_v0:
+      gpu_device_id: 0
+      allow_sliding: True
+  task:
+    success_reward: 2.5
+    slack_reward: -1e-3
+    measurements:
+      distance_to_goal:
+        distance_to: VIEW_POINTS
+      success:
+        success_distance: 1.0
+      spl:
+        type: SPL
+  dataset:
+    type: ObjectNav-v1
+    split: val
+    scenes_dir: /mnt/sda/shixiongbo/data/scene_datasets
+    data_path: /mnt/sda/shixiongbo/data/datasets/objectnav_hm3d_v2/{split}/{split}.json.gz

@@ -58,6 +58,6 @@ habitat:
         type: SPL
   dataset:
     type: ObjectNav-v1
-    split: val
+    split: train
     scenes_dir: /mnt/sda/shixiongbo/data/scene_datasets
     data_path: /mnt/sda/shixiongbo/data/datasets/objectnav_hm3d_v2/{split}/{split}.json.gz

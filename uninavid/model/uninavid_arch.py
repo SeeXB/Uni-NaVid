@@ -621,18 +621,37 @@ class UniNaVIDMetaForCausalLM(ABC):
             # only used for right padding in tokenlizer
             if attention_mask is not None:
                 new_attention_mask = []
-                for cur_attention_mask, cur_new_labels, cur_new_labels_align in zip(attention_mask, _new_labels,
-                                                                                    new_labels):
-                    new_attn_mask_pad_left = torch.full((cur_new_labels.shape[0] - labels.shape[1],), True,
-                                                        dtype=attention_mask.dtype, device=attention_mask.device)
-                    new_attn_mask_pad_right = torch.full((cur_new_labels_align.shape[0] - cur_new_labels.shape[0],),
-                                                         False, dtype=attention_mask.dtype,
-                                                         device=attention_mask.device)
-                    cur_new_attention_mask = torch.cat(
-                        (new_attn_mask_pad_left, cur_attention_mask, new_attn_mask_pad_right), dim=0)
-                    new_attention_mask.append(cur_new_attention_mask)
-                attention_mask = torch.stack(new_attention_mask, dim=0)
-                assert attention_mask.shape == new_labels.shape
+                if labels is not None:
+                    for cur_attention_mask, cur_new_labels, cur_new_labels_align in zip(attention_mask, _new_labels,
+                                                                                        new_labels):
+                        new_attn_mask_pad_left = torch.full((cur_new_labels.shape[0] - labels.shape[1],), True,
+                                                            dtype=attention_mask.dtype, device=attention_mask.device)
+                        new_attn_mask_pad_right = torch.full((cur_new_labels_align.shape[0] - cur_new_labels.shape[0],),
+                                                             False, dtype=attention_mask.dtype,
+                                                             device=attention_mask.device)
+                        cur_new_attention_mask = torch.cat(
+                            (new_attn_mask_pad_left, cur_attention_mask, new_attn_mask_pad_right), dim=0)
+                        new_attention_mask.append(cur_new_attention_mask)
+                    attention_mask = torch.stack(new_attention_mask, dim=0)
+                    assert attention_mask.shape == new_labels.shape
+                else:
+                    for cur_attention_mask, cur_new_embed in zip(attention_mask, new_input_embeds_align):
+                        pad_right = max_len - cur_attention_mask.shape[0]
+                        cur_new_attention_mask = torch.cat(
+                            (
+                                cur_attention_mask,
+                                torch.full(
+                                    (pad_right,),
+                                    False,
+                                    dtype=attention_mask.dtype,
+                                    device=attention_mask.device,
+                                ),
+                            ),
+                            dim=0,
+                        )
+                        new_attention_mask.append(cur_new_attention_mask)
+                    attention_mask = torch.stack(new_attention_mask, dim=0)
+                    assert attention_mask.shape == new_input_embeds.shape[:2]
         else:
             new_input_embeds = torch.stack(new_input_embeds, dim=0)
             if labels is not None:
@@ -694,5 +713,3 @@ class UniNaVIDMetaForCausalLM(ABC):
                     p.requires_grad = False
 
    
-
-

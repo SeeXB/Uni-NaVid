@@ -98,7 +98,9 @@ class ObstacleMap(BaseMap):
             # Populate topdown map with obstacle locations
             xy_points = obstacle_cloud[:, :2]
             pixel_points = self._xy_to_px(xy_points)
-            self._map[pixel_points[:, 1], pixel_points[:, 0]] = 1
+            pixel_points = self._filter_valid_pixel_points(pixel_points)
+            if len(pixel_points) > 0:
+                self._map[pixel_points[:, 1], pixel_points[:, 0]] = 1
 
             # Update the navigable area, which is an inverse of the obstacle map after a
             # dilation operation to accommodate the robot's radius.
@@ -114,6 +116,7 @@ class ObstacleMap(BaseMap):
         # Update the explored area
         agent_xy_location = tf_camera_to_episodic[:2, 3]
         agent_pixel_location = self._xy_to_px(agent_xy_location.reshape(1, 2))[0]
+        agent_pixel_location = self._clip_pixel_point(agent_pixel_location)
         new_explored_area = reveal_fog_of_war(
             top_down_map=self._navigable_map.astype(np.uint8),
             current_fog_of_war_mask=np.zeros_like(self._map, dtype=np.uint8),
@@ -166,6 +169,25 @@ class ObstacleMap(BaseMap):
             self._area_thresh_in_pixels,
         )
         return frontiers
+
+    def _filter_valid_pixel_points(self, pixel_points: np.ndarray) -> np.ndarray:
+        """Drop projected points that fall outside the finite map bounds."""
+        if pixel_points.size == 0:
+            return pixel_points.reshape(0, 2)
+        valid = (
+            (pixel_points[:, 0] >= 0)
+            & (pixel_points[:, 0] < self._map.shape[1])
+            & (pixel_points[:, 1] >= 0)
+            & (pixel_points[:, 1] < self._map.shape[0])
+        )
+        return pixel_points[valid]
+
+    def _clip_pixel_point(self, pixel_point: np.ndarray) -> np.ndarray:
+        """Clamp a single pixel point onto the map to avoid edge-case OOB access."""
+        clipped = np.asarray(pixel_point, dtype=int).copy()
+        clipped[0] = int(np.clip(clipped[0], 0, self._map.shape[1] - 1))
+        clipped[1] = int(np.clip(clipped[1], 0, self._map.shape[0] - 1))
+        return clipped
 
     def visualize(self) -> np.ndarray:
         """Visualizes the map."""

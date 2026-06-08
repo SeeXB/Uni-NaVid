@@ -146,6 +146,7 @@ class SubprocessNavEnv:
         # Cache passthrough attributes.
         self.episode_id: Optional[str] = None
         self._episode_id: Optional[str] = None   # alias used by trainer
+        self._scene_id: Optional[str] = None
         self.target_object_name: Optional[str] = None
 
     # ------------------------------------------------------------------
@@ -157,8 +158,10 @@ class SubprocessNavEnv:
         obs = payload
         # Refresh forwarded attributes after reset.
         ep_id = self._get_attr("_episode_id")
+        scene_id = self._get_attr("_scene_id")
         self.episode_id         = ep_id
         self._episode_id        = ep_id   # alias used by trainer
+        self._scene_id          = scene_id
         self.target_object_name = self._get_attr("target_object_name")
         return obs
 
